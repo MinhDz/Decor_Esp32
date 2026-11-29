@@ -5960,6 +5960,7 @@ namespace TestDisplay {
   static int s_mediaLyricCount = 0;
   static int s_mediaLyricManualScroll = -1; // -1 = tự động cuộn theo thời gian phát nhạc
   static int s_lastActiveLyricIdx = -1;
+  static uint32_t s_mediaLyricVersion = 0;
 
   static int getActiveMediaLyricIndex() {
     if (s_mediaLyricCount <= 0) return -1;
@@ -6368,106 +6369,142 @@ namespace TestDisplay {
 
     // Nếu đang mở Màn hình Xem Lời Bài Hát Đồng Bộ Karaoke (s40MediaSubState == 5)
     if (s40MediaSubState == 5) {
+      static int s_lastSub5ActiveIdx = -999;
+      static int s_lastSub5CenterIdx = -999;
+      static int s_lastSub5TrackIdx  = -999;
+      static int s_lastSub5Count     = -999;
+      static uint32_t s_lastSub5Ver  = 0;
+      static VnPsramCanvas16* s_lyricCanvas = nullptr;
+
       uint16_t pCol = (s_mediaThemePrimary != 0) ? s_mediaThemePrimary : C_NEON_CYAN;
       uint16_t aCol = (s_mediaThemeAccent  != 0) ? s_mediaThemeAccent  : C_NEON_PINK;
 
-      if (fullRedraw) {
-        tft->fillRect(0, 22, W, tft->height() - 44, C_DARK_BG);
-        drawSymbianChrome("LỜI BÀI HÁT (LYRIC)", "[MENU:TùyChọn]", "[OK:Phát/Dừng]", "[EXIT:QuayLại]");
+      bool needHeaderDraw = fullRedraw || (s_lastSub5TrackIdx != s40MediaTrackIdx) || (s_lastSub5Ver != s_mediaLyricVersion);
+      if (needHeaderDraw) {
+        if (fullRedraw) {
+          tft->fillRect(0, 22, W, tft->height() - 44, C_DARK_BG);
+          drawSymbianChrome("LỜI BÀI HÁT (LYRIC)", "[MENU:TùyChọn]", "[OK:Phát/Dừng]", "[EXIT:QuayLại]");
+        }
+        // Vẽ khung tiêu đề bài hát 1 lần duy nhất khi mở màn hình hoặc đổi bài
+        tft->fillRoundRect(8, 26, W - 16, 26, 5, 0x1128);
+        tft->drawRoundRect(8, 26, W - 16, 26, 5, pCol);
+        String sTitle = (s40MediaTrackCount > 0) ? s40MediaTracks[s40MediaTrackIdx] : "Chưa có bài hát";
+        int sl = sTitle.lastIndexOf('/');
+        if (sl >= 0) sTitle = sTitle.substring(sl + 1);
+        if (vnStrLen(sTitle) > 22) sTitle = vnSubstr(sTitle, 0, 22);
+
+        tft->setTextSize(1);
+        tft->setTextColor(C_YELLOW, 0x1128);
+        tft->setCursor(14, 34);
+        tft->print(sTitle);
+
+        s_lastSub5ActiveIdx = -999;
+        s_lastSub5CenterIdx = -999;
+        s_lastSub5TrackIdx  = s40MediaTrackIdx;
+        s_lastSub5Ver       = s_mediaLyricVersion;
       }
 
-      // 1. Thanh tiêu đề bài hát & thời gian hiện tại (y = 26..52)
-      tft->fillRoundRect(8, 26, W - 16, 26, 5, 0x1128);
-      tft->drawRoundRect(8, 26, W - 16, 26, 5, pCol);
-      String sTitle = (s40MediaTrackCount > 0) ? s40MediaTracks[s40MediaTrackIdx] : "Chưa có bài hát";
-      int sl = sTitle.lastIndexOf('/');
-      if (sl >= 0) sTitle = sTitle.substring(sl + 1);
-      if (vnStrLen(sTitle) > 22) sTitle = vnSubstr(sTitle, 0, 22);
-
-      tft->setTextSize(1);
-      tft->setTextColor(C_YELLOW, 0x1128);
-      tft->setCursor(14, 34);
-      tft->print(sTitle);
-
+      // 1. Cập nhật riêng đồng hồ mm:ss/mm:ss tại chỗ (KHÔNG xóa nền fillRoundRect tránh nháy màn hình)
       uint16_t totSec = (s40MediaTrackCount > 0) ? s40MediaDurations[s40MediaTrackIdx] : 180;
       char tBuf[16];
       snprintf(tBuf, sizeof(tBuf), "%02u:%02u/%02u:%02u", s40MediaCurSec / 60, s40MediaCurSec % 60, totSec / 60, totSec % 60);
+      tft->setTextSize(1);
       tft->setTextColor(s40MediaPlaying ? C_NEON_GREEN : C_NEON_AMBER, 0x1128);
       tft->setCursor(W - 76, 34);
       tft->print(tBuf);
 
-      // 2. Khung hiển thị Lời bài hát đồng bộ (y = 56..282)
-      tft->fillRoundRect(8, 56, W - 16, 226, 7, C_CARD_BG);
-      tft->drawRoundRect(8, 56, W - 16, 226, 7, aCol);
+      int activeIdx = getActiveMediaLyricIndex();
+      int centerIdx = (s_mediaLyricManualScroll >= 0) ? constrain(s_mediaLyricManualScroll, 0, max(0, s_mediaLyricCount - 1)) : activeIdx;
 
-      if (s_mediaLyricCount <= 0) {
-        tft->setTextColor(C_YELLOW, C_CARD_BG);
-        tft->setCursor(32, 114);
-        tft->print("CHƯA CÓ LỜI BÀI HÁT (LYRIC)");
-        tft->setTextColor(C_SLATE, C_CARD_BG);
-        tft->setCursor(22, 136);
-        tft->print("Khi phát nhạc Zing MP3 từ ứng dụng");
-        tft->setCursor(26, 152);
-        tft->print("DecorSpaceCompanion, lời bài hát");
-        tft->setCursor(28, 168);
-        tft->print("sẽ tự động đồng bộ xuống trạm!");
+      // 2. Nếu câu hát hiện tại và vị trí cuộn KHÔNG thay đổi -> Giữ nguyên khung Lyric, tuyệt đối không quét lại màn hình!
+      if (!needHeaderDraw &&
+          activeIdx == s_lastSub5ActiveIdx &&
+          centerIdx == s_lastSub5CenterIdx &&
+          s_mediaLyricCount == s_lastSub5Count) {
         return;
       }
 
-      int activeIdx = getActiveMediaLyricIndex();
-      int centerIdx = (s_mediaLyricManualScroll >= 0) ? constrain(s_mediaLyricManualScroll, 0, s_mediaLyricCount - 1) : activeIdx;
-      int startIdx = max(0, min(centerIdx - 1, max(0, s_mediaLyricCount - 5)));
+      s_lastSub5ActiveIdx = activeIdx;
+      s_lastSub5CenterIdx = centerIdx;
+      s_lastSub5Count     = s_mediaLyricCount;
 
-      int curY = 63;
-      for (int row = 0; row < 5 && (startIdx + row) < s_mediaLyricCount; row++) {
-        int idx = startIdx + row;
-        bool isCurrent = (idx == activeIdx);
-        bool isSelected = (idx == centerIdx);
-        int boxH = isCurrent ? 50 : 38;
-        if (curY + boxH > 276) break;
+      // 3. Kết xuất khung Lời bài hát (224x226) trên bộ đệm PSRAM Canvas chống nháy 100%
+      const int lx = 8, ly = 56, lw = W - 16, lh = 226;
+      if (!s_lyricCanvas) {
+        s_lyricCanvas = new VnPsramCanvas16(lw, lh);
+      }
 
-        uint16_t bgCol = isCurrent ? 0x1949 : (isSelected ? 0x10A3 : 0x0841);
-        uint16_t brdCol = isCurrent ? C_YELLOW : (isSelected ? pCol : 0x2124);
-        tft->fillRoundRect(14, curY, W - 28, boxH, 5, bgCol);
-        tft->drawRoundRect(14, curY, W - 28, boxH, 5, brdCol);
+      if (s_lyricCanvas && s_lyricCanvas->getBuffer()) {
+        s_lyricCanvas->fillScreen(C_DARK_BG);
+        s_lyricCanvas->fillRoundRect(0, 0, lw, lh, 7, C_CARD_BG);
+        s_lyricCanvas->drawRoundRect(0, 0, lw, lh, 7, aCol);
+        s_lyricCanvas->setTextSize(1);
 
-        // Nhãn mốc thời gian mm:ss góc trái trên
-        uint16_t lSec = (uint16_t)(s_mediaLyrics[idx].timeMs / 1000UL);
-        tft->setTextColor(isCurrent ? pCol : C_SLATE, bgCol);
-        tft->setCursor(20, curY + 5);
-        tft->printf("[%02u:%02u]%s", lSec / 60, lSec % 60, isCurrent ? " ♪ ĐANG HÁT" : "");
-
-        // Tự động ngắt dòng lời bài hát (tối đa 2 dòng cho câu đang hát, 1 dòng cho câu khác)
-        String lineText = s_mediaLyrics[idx].text;
-        uint16_t txtCol = isCurrent ? C_YELLOW : ((idx < activeIdx) ? C_SLATE : C_WHITE);
-        tft->setTextColor(txtCol, bgCol);
-
-        if (isCurrent) {
-          String wrapped[3];
-          int nLines = wrapTextWordBoundary(lineText, 31, wrapped, 3);
-          tft->setCursor(20, curY + 19);
-          tft->print(nLines > 0 ? wrapped[0] : lineText);
-          if (nLines > 1) {
-            tft->setCursor(20, curY + 33);
-            tft->print(wrapped[1]);
-          }
+        if (s_mediaLyricCount <= 0) {
+          s_lyricCanvas->setTextColor(C_YELLOW);
+          s_lyricCanvas->setCursor(24, 58);
+          s_lyricCanvas->print("CHƯA CÓ LỜI BÀI HÁT (LYRIC)");
+          s_lyricCanvas->setTextColor(C_SLATE);
+          s_lyricCanvas->setCursor(14, 80);
+          s_lyricCanvas->print("Khi phát nhạc Zing MP3 từ ứng dụng");
+          s_lyricCanvas->setCursor(18, 96);
+          s_lyricCanvas->print("DecorSpaceCompanion, lời bài hát");
+          s_lyricCanvas->setCursor(20, 112);
+          s_lyricCanvas->print("sẽ tự động đồng bộ xuống trạm!");
         } else {
-          if (vnStrLen(lineText) > 31) lineText = vnSubstr(lineText, 0, 31);
-          tft->setCursor(20, curY + 20);
-          tft->print(lineText);
-        }
+          int startIdx = max(0, min(centerIdx - 1, max(0, s_mediaLyricCount - 5)));
+          int curY = 7;
+          for (int row = 0; row < 5 && (startIdx + row) < s_mediaLyricCount; row++) {
+            int idx = startIdx + row;
+            bool isCurrent = (idx == activeIdx);
+            bool isSelected = (idx == centerIdx);
+            int boxH = isCurrent ? 50 : 38;
+            if (curY + boxH > lh - 6) break;
 
-        curY += boxH + 4;
+            uint16_t bgCol = isCurrent ? 0x1949 : (isSelected ? 0x10A3 : 0x0841);
+            uint16_t brdCol = isCurrent ? C_YELLOW : (isSelected ? pCol : 0x2124);
+            s_lyricCanvas->fillRoundRect(6, curY, lw - 12, boxH, 5, bgCol);
+            s_lyricCanvas->drawRoundRect(6, curY, lw - 12, boxH, 5, brdCol);
+
+            uint16_t lSec = (uint16_t)(s_mediaLyrics[idx].timeMs / 1000UL);
+            s_lyricCanvas->setTextColor(isCurrent ? pCol : C_SLATE);
+            s_lyricCanvas->setCursor(12, curY + 5);
+            s_lyricCanvas->printf("[%02u:%02u]%s", lSec / 60, lSec % 60, isCurrent ? " ♪ ĐANG HÁT" : "");
+
+            String lineText = s_mediaLyrics[idx].text;
+            uint16_t txtCol = isCurrent ? C_YELLOW : ((idx < activeIdx) ? C_SLATE : C_WHITE);
+            s_lyricCanvas->setTextColor(txtCol);
+
+            if (isCurrent) {
+              String wrapped[3];
+              int nLines = wrapTextWordBoundary(lineText, 31, wrapped, 3);
+              s_lyricCanvas->setCursor(12, curY + 19);
+              s_lyricCanvas->print(nLines > 0 ? wrapped[0] : lineText);
+              if (nLines > 1) {
+                s_lyricCanvas->setCursor(12, curY + 33);
+                s_lyricCanvas->print(wrapped[1]);
+              }
+            } else {
+              if (vnStrLen(lineText) > 31) lineText = vnSubstr(lineText, 0, 31);
+              s_lyricCanvas->setCursor(12, curY + 20);
+              s_lyricCanvas->print(lineText);
+            }
+            curY += boxH + 4;
+          }
+        }
+        DisplayDriver::fastBlockTransfer(lx, ly, s_lyricCanvas->getBuffer(), lw, lh);
       }
       return;
     }
 
     // Nếu đang mở Danh sách Bài hát quét từ Thẻ SD hoặc Online (s40MediaSubState == 2)
     if (s40MediaSubState == 2) {
-      tft->fillRect(0, 22, W, tft->height() - 44, C_DARK_BG);
-      String listHdr = s40MediaIsOnline ? ("PLAYLIST: " + (s40MediaPlaylistTitle.length() > 0 ? s40MediaPlaylistTitle : "YOUTUBE")) : "DANH SÁCH BÀI HÁT (SD)";
-      if (vnStrLen(listHdr) > 24) listHdr = vnSubstr(listHdr, 0, 24);
-      drawSymbianChrome(listHdr.c_str(), "[MENU:TùyChọn]", "[OK:Phát]", "[EXIT:QuayLại]");
+      if (fullRedraw) {
+        tft->fillRect(0, 22, W, tft->height() - 44, C_DARK_BG);
+        String listHdr = s40MediaIsOnline ? ("PLAYLIST: " + (s40MediaPlaylistTitle.length() > 0 ? s40MediaPlaylistTitle : "YOUTUBE")) : "DANH SÁCH BÀI HÁT (SD)";
+        if (vnStrLen(listHdr) > 24) listHdr = vnSubstr(listHdr, 0, 24);
+        drawSymbianChrome(listHdr.c_str(), "[MENU:TùyChọn]", "[OK:Phát]", "[EXIT:QuayLại]");
+      }
       int startIdx = max(0, min(s40MediaListCursor - 2, max(0, s40MediaTrackCount - 6)));
       for (int row = 0; row < 6 && (startIdx + row) < s40MediaTrackCount; row++) {
         int idx = startIdx + row;
@@ -12164,6 +12201,7 @@ namespace TestDisplay {
     s_mediaLyricCount = constrain(count, 0, MAX_MEDIA_LYRIC_LINES);
     s_mediaLyricManualScroll = -1;
     s_lastActiveLyricIdx = -1;
+    s_mediaLyricVersion++;
     for (int i = 0; i < s_mediaLyricCount; i++) {
       s_mediaLyrics[i].timeMs = timesMs ? timesMs[i] : (uint32_t)(i * 4000UL);
       s_mediaLyrics[i].text   = lines ? lines[i] : "";
@@ -12173,7 +12211,12 @@ namespace TestDisplay {
 
     Serial.printf("🎤 [MEDIA LYRICS] Đã nạp %d câu lời bài hát đồng bộ thời gian (.lrc)\n", s_mediaLyricCount);
     if (currentMode == 12 && !isScreenSleeping) {
-      drawMediaPlayerAppScreen(false);
+      if (s40MediaSubState == 0) {
+        drawMediaTopVisualizerOnly();
+        drawMediaProgressAndTimeOnly();
+      } else if (s40MediaSubState == 5) {
+        drawMediaPlayerAppScreen(false);
+      }
     }
   }
 
@@ -12181,6 +12224,7 @@ namespace TestDisplay {
     s_mediaLyricCount = 0;
     s_mediaLyricManualScroll = -1;
     s_lastActiveLyricIdx = -1;
+    s_mediaLyricVersion++;
     s_mediaThemePrimary = C_NEON_CYAN;
     s_mediaThemeAccent  = C_NEON_PINK;
   }
