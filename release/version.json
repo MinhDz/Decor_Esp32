@@ -1,9 +1,9 @@
 {
-  "version": "v3.4.0",
+  "version": "v3.4.1",
   "name": "Space OS",
-  "build_date": "2026-11-27",
+  "build_date": "2026-11-29",
   "bin_url": "https://raw.githubusercontent.com/MinhDz/Decor_Esp32/main/release/firmware.bin",
-  "release_url": "https://github.com/MinhDz/Decor_Esp32/releases/download/v3.4.0/firmware.bin",
-  "size": 2251968,
-  "changelog": "🚀 Space OS v3.4.0 (2026-11-27):\n- feat(v3.4.0): add Standby voice wake, Live 2-way VAD conversation & voice exit to standby"
+  "release_url": "https://github.com/MinhDz/Decor_Esp32/releases/download/v3.4.1/firmware.bin",
+  "size": 2260256,
+  "changelog": "🚀 Space OS v3.4.1 (2026-11-29):\n- feat(v3.4.1): Zing MP3 online music player, spinning Vinyl cover art, dynamic theme & synced Lyrics viewer"
 }
