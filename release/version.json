@@ -1,9 +1,9 @@
 {
-  "version": "v3.4.1",
+  "version": "v3.4.2",
   "name": "Space OS",
   "build_date": "2026-11-29",
   "bin_url": "https://raw.githubusercontent.com/MinhDz/Decor_Esp32/main/release/firmware.bin",
-  "release_url": "https://github.com/MinhDz/Decor_Esp32/releases/download/v3.4.1/firmware.bin",
-  "size": 2260256,
-  "changelog": "🚀 Space OS v3.4.1 (2026-11-29):\n- feat(v3.4.1): Zing MP3 online music player, spinning Vinyl cover art, dynamic theme & synced Lyrics viewer"
+  "release_url": "https://github.com/MinhDz/Decor_Esp32/releases/download/v3.4.2/firmware.bin",
+  "size": 2263696,
+  "changelog": "🚀 Space OS v3.4.2 (2026-11-29):\n- fix(v3.4.2): eliminate screen scanning/flicker on Lyric screen using PSRAM canvas & differential update"
 }
