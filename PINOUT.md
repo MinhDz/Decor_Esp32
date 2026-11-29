@@ -147,7 +147,7 @@ Việc tách riêng biệt cụm chân I2S cho Loa và Mic giúp ESP32-S3 chạy
   | **Thả tay (Nhả phím)** | NONE | Hở mạch ($\infty$) | $3.30\,\text{V}$ | $\approx 3.27\,\text{V}$ | $\ge 2880\,\text{mV}$ ($> 2.88\,\text{V}$) |
 - **`GPIO 46` (CHG_STAT / Vin MH-CD42)**: Đọc trạng thái High/Low từ chân ngõ vào Vin của module sạc xả tự ngắt MH-CD42 (qua cầu phân áp an toàn $10\,\text{k}\Omega / 15\,\text{k}\Omega$ để hạ $5\,\text{V} \to 3.0\,\text{V}$). Logic:
   - **HIGH ($\approx 3.0\,\text{V}$)**: Đang cắm nguồn sạc USB (Vin có 5V $\to$ Trạng thái: Đang Sạc).
-  - **LOW ($0\,\text{V}$)**: Đã rút sạc (Vin = 0V $\to$ Trạng thái: Không sạc / Đang chạy pin Lithium).
+  - **LOW ($0\,\text{V}$)**: Đã rnút sạc (Vin = 0V $\to$ Trạng thái: Không sạc / Đang chạy pin Lithium).
   - GPIO 46 là chân Input-Only chuyên dụng, cực kỳ an toàn và ổn định.
 - **`GPIO 2` (BAT_ADC)**: Đọc điện áp pin Lithium 18650 qua cầu phân áp $100\,\text{k}\Omega / 100\,\text{k}\Omega$ và tụ lọc $100\,\text{nF}$ (kênh ADC1_CH1, tỉ lệ chia 1/2, ngõ vào $1.5\,\text{V} - 2.1\,\text{V}$). Khối ADC1 hoạt động hoàn toàn độc lập, không bị nhiễu hay xung đột khi hệ thống bật thu phát sóng WiFi.
 - **`GPIO 20` (TOUCH_PAD)**: Tín hiệu chạm Digital SIG từ cảm biến điện dung TTP223 (Active HIGH, RTC_GPIO20). Hỗ trợ đánh thức hệ thống từ Deep Sleep và tương tác chạm đổi hiệu ứng đèn decor / chuyển bài nhạc / đánh thức XiaoZhi.

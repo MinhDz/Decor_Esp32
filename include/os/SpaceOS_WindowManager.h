@@ -83,12 +83,17 @@ namespace TestDisplay {
   int  getUiThemeIdx();
   void setUiThemeIdx(int idx);
 
-  // --- HỖ TRỢ PLAYLIST NHẠC TRỰC TUYẾN (YOUTUBE / ONLINE PLAYLIST TRÊN MODE 12) ---
+  // --- HỖ TRỢ PLAYLIST NHẠC TRỰC TUYẾN (ZING MP3 / YOUTUBE ONLINE TRÊN MODE 12) ---
   void setOnlinePlaylist(const String titles[], const uint16_t durations[], const String ids[], int count, const String& playlistName);
   bool isOnlinePlaylistActive();
   void clearOnlinePlaylist();
   String getOnlinePlaylistName();
   String getOnlineTrackId(int idx);
+  void setOnlineCoverArtRgb565(const uint8_t* rawBytes, size_t len, uint16_t primaryColor = 0, uint16_t accentColor = 0);
+  void setMediaLyrics(const uint32_t timesMs[], const String lines[], int count, uint16_t primaryColor = 0, uint16_t accentColor = 0);
+  void clearMediaLyrics();
+  int  getMediaLyricsCount();
+  String getCurrentMediaLyricLine();
 
   // --- ĐỒNG BỘ & ĐIỀU KHIỂN TRỢ LÝ XIAOZHI AI (MODE 11 <-> WEB UI) ---
   void getXiaoZhiChatState(String& stateStr, String& userText, String& aiReply, String& emotion,

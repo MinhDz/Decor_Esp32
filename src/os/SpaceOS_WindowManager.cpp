@@ -5941,17 +5941,63 @@ namespace TestDisplay {
     return "";
   }
 
-  // Bộ đệm Cache Ảnh bìa Album 64x64 RGB565 (8KB PSRAM) - Giải mã 1 lần duy nhất khi đổi bài hát
+  // Bộ đệm Cache Ảnh bìa Album 64x64 RGB565 (8KB PSRAM) - Dùng cho Đĩa Quay Vinyl & Nhạc SD/Zing MP3
   static uint16_t* s_cachedCoverArt = nullptr;
   static int s_cachedCoverTrackIdx = -999;
   static bool s_cachedCoverValid = false;
+  static bool s_onlineCoverArtValid = false;
+  static int s_onlineCoverTrackIdx = -999;
+  static uint16_t s_mediaThemePrimary = 0x07FF; // C_NEON_CYAN mặc định
+  static uint16_t s_mediaThemeAccent  = 0xF81F; // C_NEON_PINK mặc định
+
+  // Bộ nhớ Lời bài hát đồng bộ thời gian (.lrc Synced Lyrics từ Zing MP3 / Companion)
+  struct MediaLyricLine {
+    uint32_t timeMs;
+    String   text;
+  };
+  static const int MAX_MEDIA_LYRIC_LINES = 96;
+  static MediaLyricLine s_mediaLyrics[MAX_MEDIA_LYRIC_LINES];
+  static int s_mediaLyricCount = 0;
+  static int s_mediaLyricManualScroll = -1; // -1 = tự động cuộn theo thời gian phát nhạc
+  static int s_lastActiveLyricIdx = -1;
+
+  static int getActiveMediaLyricIndex() {
+    if (s_mediaLyricCount <= 0) return -1;
+    uint32_t curMs = (uint32_t)s40MediaCurSec * 1000UL + 350UL;
+    int active = 0;
+    for (int i = 0; i < s_mediaLyricCount; i++) {
+      if (s_mediaLyrics[i].timeMs <= curMs) {
+        active = i;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }
 
   static void invalidateCoverArtCache() {
     s_cachedCoverTrackIdx = -999;
     s_cachedCoverValid = false;
+    s_onlineCoverArtValid = false;
+    s_onlineCoverTrackIdx = -999;
   }
 
   static void ensureCoverArtCache(int cbX, int cbY) {
+    if (s40MediaIsOnline) {
+      if (s_onlineCoverArtValid && s_onlineCoverTrackIdx == s40MediaTrackIdx && s_cachedCoverArt != nullptr) {
+        s_cachedCoverTrackIdx = s40MediaTrackIdx;
+        s_cachedCoverValid = true;
+        return;
+      }
+      // Nếu vừa đổi sang bài online mới mà PC chưa kịp đẩy cover mới xuống -> tạm ẩn cover cũ
+      if (s_onlineCoverTrackIdx != s40MediaTrackIdx) {
+        s_onlineCoverArtValid = false;
+        s_cachedCoverValid = false;
+        s_cachedCoverTrackIdx = s40MediaTrackIdx;
+      }
+      return;
+    }
+
     if (s_cachedCoverTrackIdx == s40MediaTrackIdx && s_cachedCoverArt != nullptr) {
       return; // Đã nạp sẵn trong PSRAM, không đọc lại SD
     }
@@ -6032,8 +6078,11 @@ namespace TestDisplay {
     }
     if (!mediaVisCanvas) return;
 
+    uint16_t pCol = (s_mediaThemePrimary != 0) ? s_mediaThemePrimary : C_NEON_CYAN;
+    uint16_t aCol = (s_mediaThemeAccent  != 0) ? s_mediaThemeAccent  : C_NEON_PINK;
+
     mediaVisCanvas->fillScreen(0x0842);
-    mediaVisCanvas->drawRoundRect(0, 0, vw, vh, 6, C_NEON_CYAN);
+    mediaVisCanvas->drawRoundRect(0, 0, vw, vh, 6, pCol);
 
     int vol = TestAudio::getMusicVolumePct();
     int micPeak = s40MediaPlaying ? TestAudio::getLastMicLevelPct() : 0;
@@ -6046,109 +6095,105 @@ namespace TestDisplay {
 
     if (s40MediaVisMode == 0) {
       ensureCoverArtCache(14, 7);
-      bool hasCover = s_cachedCoverValid;
+      bool hasCover = (s_cachedCoverValid && s_cachedCoverArt != nullptr);
+
+      // --- ĐĨA QUAY VINYL HIỂN THỊ TRỰC TIẾP ẢNH BÌA THUMBNAIL XOAY TRÒN 15 FPS ---
+      int dcx = 46, dcy = 41, dr = 35;
+      // 1. Vành đĩa than đen ngoài cùng + các đường rãnh đồng tâm
+      mediaVisCanvas->fillCircle(dcx, dcy, dr, C_BLACK);
+      mediaVisCanvas->drawCircle(dcx, dcy, dr, aCol);
+      mediaVisCanvas->drawCircle(dcx, dcy, dr - 3, 0x2124);
+      mediaVisCanvas->drawCircle(dcx, dcy, dr - 6, 0x3186);
+
+      // 2. Nan quạt phản chiếu ánh sáng trên vành đĩa than xoay theo s40MediaDiscAngle
+      for (int k = 0; k < 2; k++) {
+        float a1 = s40MediaDiscAngle + k * 3.14159f;
+        float a2 = a1 + 0.32f;
+        int x1 = dcx + (int)(cosf(a1) * (dr - 1));
+        int y1 = dcy + (int)(sinf(a1) * (dr - 1));
+        int x2 = dcx + (int)(cosf(a2) * (dr - 1));
+        int y2 = dcy + (int)(sinf(a2) * (dr - 1));
+        mediaVisCanvas->fillTriangle(dcx, dcy, x1, y1, x2, y2, 0x1949);
+      }
 
       if (hasCover) {
-        // --- CÓ ẢNH BÌA ALBUM: Hiển thị Khung Ảnh Bìa 68x68 nổi bật bo tròn góc ---
-        int cbX = 14, cbY = 7, cbW = 68, cbH = 68;
-        mediaVisCanvas->fillRoundRect(cbX, cbY, cbW, cbH, 6, C_BLACK);
-        mediaVisCanvas->drawRoundRect(cbX, cbY, cbW, cbH, 6, C_NEON_PINK);
-        mediaVisCanvas->drawRoundRect(cbX - 1, cbY - 1, cbW + 2, cbH + 2, 7, C_NEON_CYAN);
-
-        if (s_cachedCoverArt) {
-          // Blit trực tiếp 64x64 từ PSRAM Cache vào Canvas cực nhanh (0.02ms, KHÔNG đọc thẻ nhớ SD!)
-          for (int py = 0; py < 64; py++) {
-            for (int px = 0; px < 64; px++) {
-              mediaVisCanvas->drawPixel(cbX + 2 + px, cbY + 2 + py, s_cachedCoverArt[py * 64 + px]);
+        // 3A. CÓ ẢNH THUMBNAIL BÀI HÁT: Ánh xạ & Xoay tròn ảnh bìa 64x64 bên trong lòng Đĩa Vinyl (bán kính r = 27)
+        float cosA = cosf(-s40MediaDiscAngle);
+        float sinA = sinf(-s40MediaDiscAngle);
+        const int artR = 27;
+        const int artR2 = artR * artR;
+        for (int dy = -artR; dy <= artR; dy++) {
+          int dy2 = dy * dy;
+          for (int dx = -artR; dx <= artR; dx++) {
+            int r2 = dx * dx + dy2;
+            if (r2 > 16 && r2 <= artR2) { // r > 4 (lỗ trục tâm) và r <= 27 (lòng đĩa)
+              int tx = 32 + (int)((dx * cosA - dy * sinA) * 1.15f);
+              int ty = 32 + (int)((dx * sinA + dy * cosA) * 1.15f);
+              if ((unsigned)tx < 64U && (unsigned)ty < 64U) {
+                mediaVisCanvas->drawPixel(dcx + dx, dcy + dy, s_cachedCoverArt[ty * 64 + tx]);
+              }
             }
           }
         }
-
-        // Phần nhãn thông tin bài hát & Phổ sóng âm mini 8 cột bên phải ảnh bìa
-        mediaVisCanvas->setTextSize(1);
-        mediaVisCanvas->setTextColor(C_YELLOW);
-        mediaVisCanvas->setCursor(92, 10);
-        mediaVisCanvas->print("ẢNH BÌA ALBUM");
-        mediaVisCanvas->setTextColor(s40MediaPlaying ? C_NEON_GREEN : C_SLATE);
-        mediaVisCanvas->setCursor(92, 22);
-        mediaVisCanvas->printf("TRẠNG THÁI: %s", s40MediaPlaying ? "ĐANG PHÁT" : "TẠM DỪNG ");
-
-        for (int b = 0; b < 8; b++) {
-          int bh = 3;
-          if (s40MediaPlaying) {
-            int realBar = (realSpec16[b * 2] * 38) / 100;
-            float s = fabsf(sinf(s40MediaWavePhase + b * 0.7f));
-            int simBar  = 6 + (int)(s * 28.0f * ampScale);
-            bh = hasLiveAudioSignal ? max(realBar, simBar / 2) : simBar;
-            bh = constrain(bh, 3, 38);
-          }
-          int bx = 92 + b * 15;
-          int by = 73 - bh;
-          uint16_t bCol = !s40MediaPlaying ? C_SLATE : ((b % 2 == 0) ? C_NEON_GREEN : C_NEON_PINK);
-          mediaVisCanvas->fillRect(bx, by, 10, bh, bCol);
-          mediaVisCanvas->drawFastHLine(bx, by, 10, C_WHITE);
-        }
+        // Viền ngăn cách giữa ảnh bìa Vinyl và vành đĩa than đen + trục tâm đĩa
+        mediaVisCanvas->drawCircle(dcx, dcy, artR, pCol);
+        mediaVisCanvas->fillCircle(dcx, dcy, 4, C_BLACK);
+        mediaVisCanvas->drawCircle(dcx, dcy, 4, C_YELLOW);
       } else {
-        // --- KHÔNG CÓ ẢNH BÌA: HIỂN THỊ ĐĨA QUAY VINYL / CD (SPINNING TURNTABLE) ---
-        int dcx = 48, dcy = 41, dr = 33;
-        // Thân đĩa than đen + các vòng rãnh đồng tâm
-        mediaVisCanvas->fillCircle(dcx, dcy, dr, C_BLACK);
-        mediaVisCanvas->drawCircle(dcx, dcy, dr, C_NEON_PINK);
-        mediaVisCanvas->drawCircle(dcx, dcy, dr - 5, 0x2124);
+        // 3B. CHƯA CÓ ẢNH THUMBNAIL: Vẽ các rãnh đĩa than truyền thống & nhãn đĩa trung tâm
         mediaVisCanvas->drawCircle(dcx, dcy, dr - 11, 0x3186);
         mediaVisCanvas->drawCircle(dcx, dcy, dr - 17, 0x2124);
-
-        // Nan quạt phản chiếu ánh sáng xoay theo góc s40MediaDiscAngle
-        for (int k = 0; k < 2; k++) {
-          float a1 = s40MediaDiscAngle + k * 3.14159f;
-          float a2 = a1 + 0.35f;
-          int x1 = dcx + (int)(cosf(a1) * (dr - 3));
-          int y1 = dcy + (int)(sinf(a1) * (dr - 3));
-          int x2 = dcx + (int)(cosf(a2) * (dr - 3));
-          int y2 = dcy + (int)(sinf(a2) * (dr - 3));
-          mediaVisCanvas->fillTriangle(dcx, dcy, x1, y1, x2, y2, 0x1949);
-          mediaVisCanvas->drawLine(dcx, dcy, x1, y1, C_NEON_CYAN);
-        }
-
-        // Nhãn đĩa trung tâm (Record Label) + dấu chấm xoay
-        mediaVisCanvas->fillCircle(dcx, dcy, 11, C_NEON_PINK);
+        mediaVisCanvas->fillCircle(dcx, dcy, 11, aCol);
         mediaVisCanvas->drawCircle(dcx, dcy, 11, C_YELLOW);
         int dotX = dcx + (int)(cosf(s40MediaDiscAngle) * 6);
         int dotY = dcy + (int)(sinf(s40MediaDiscAngle) * 6);
         mediaVisCanvas->fillCircle(dotX, dotY, 2, C_YELLOW);
         mediaVisCanvas->fillCircle(dcx, dcy, 3, C_BLACK);
+      }
 
-        // Cần kim đọc đĩa (Tonearm)
-        mediaVisCanvas->fillCircle(88, 12, 4, C_SLATE);
+      // 4. Cần kim đọc đĩa (Tonearm) bên phải đĩa Vinyl
+      mediaVisCanvas->fillCircle(88, 12, 4, C_SLATE);
+      if (s40MediaPlaying) {
+        mediaVisCanvas->drawLine(88, 12, 75, 48, C_WHITE);
+        mediaVisCanvas->fillRect(72, 46, 5, 4, C_YELLOW);
+      } else {
+        mediaVisCanvas->drawLine(88, 12, 88, 54, C_SLATE);
+        mediaVisCanvas->fillRect(86, 52, 5, 4, C_NEON_AMBER);
+      }
+
+      // 5. Phần thông tin, Lời bài hát rút gọn & Equalizer 8 cột bên phải đĩa Vinyl
+      mediaVisCanvas->setTextSize(1);
+      mediaVisCanvas->setTextColor(C_YELLOW);
+      mediaVisCanvas->setCursor(98, 9);
+      mediaVisCanvas->print(s40MediaIsOnline ? (hasCover ? "VINYL ZING MP3" : "ĐĨA VINYL ONLINE") : "ĐĨA QUAY VINYL");
+
+      int activeLyric = getActiveMediaLyricIndex();
+      if (activeLyric >= 0 && activeLyric < s_mediaLyricCount) {
+        String lLine = s_mediaLyrics[activeLyric].text;
+        if (vnStrLen(lLine) > 19) lLine = vnSubstr(lLine, 0, 19);
+        mediaVisCanvas->setTextColor(pCol);
+        mediaVisCanvas->setCursor(98, 22);
+        mediaVisCanvas->print(lLine);
+      } else {
+        mediaVisCanvas->setTextColor(s40MediaPlaying ? pCol : C_SLATE);
+        mediaVisCanvas->setCursor(98, 22);
+        mediaVisCanvas->printf("TT: %s", s40MediaPlaying ? "ĐANG PHÁT" : "TẠM DỪNG ");
+      }
+
+      for (int b = 0; b < 8; b++) {
+        int bh = 3;
         if (s40MediaPlaying) {
-          mediaVisCanvas->drawLine(88, 12, 74, 48, C_WHITE);
-          mediaVisCanvas->fillRect(71, 46, 5, 4, C_YELLOW);
-        } else {
-          mediaVisCanvas->drawLine(88, 12, 88, 54, C_SLATE);
-          mediaVisCanvas->fillRect(86, 52, 5, 4, C_NEON_AMBER);
+          int realBar = (realSpec16[b * 2] * 34) / 100;
+          int simBar  = 6 + (int)(fabsf(sinf(s40MediaWavePhase + b * 0.7f)) * 24.0f * ampScale);
+          bh = hasLiveAudioSignal ? max(realBar, simBar / 2) : simBar;
+          bh = constrain(bh, 3, 34);
         }
-
-        // Phần thông tin & Equalizer mini bên phải đĩa (Dừng hẳn về 3px khi Pause/Stop)
-        mediaVisCanvas->setTextSize(1);
-        mediaVisCanvas->setTextColor(C_YELLOW);
-        mediaVisCanvas->setCursor(100, 10);
-        mediaVisCanvas->print("ĐĨA QUAY VINYL");
-        mediaVisCanvas->setTextColor(s40MediaPlaying ? C_NEON_CYAN : C_SLATE);
-        mediaVisCanvas->setCursor(100, 22);
-        mediaVisCanvas->printf("TRẠNG THÁI: %s", s40MediaPlaying ? "ĐANG PHÁT" : "TẠM DỪNG ");
-
-        for (int b = 0; b < 8; b++) {
-          int bh = 3;
-          if (s40MediaPlaying) {
-            int realBar = (realSpec16[b * 2] * 34) / 100;
-            int simBar  = 6 + (int)(fabsf(sinf(s40MediaWavePhase + b * 0.7f)) * 24.0f * ampScale);
-            bh = hasLiveAudioSignal ? max(realBar, simBar / 2) : simBar;
-            bh = constrain(bh, 3, 34);
-          }
-          int bx = 100 + b * 14;
-          int by = 72 - bh;
-          uint16_t bCol = !s40MediaPlaying ? C_SLATE : ((b % 2 == 0) ? C_NEON_GREEN : C_NEON_PINK);
-          mediaVisCanvas->fillRect(bx, by, 9, bh, bCol);
+        int bx = 98 + b * 14;
+        int by = 73 - bh;
+        uint16_t bCol = !s40MediaPlaying ? C_SLATE : ((b % 2 == 0) ? pCol : aCol);
+        mediaVisCanvas->fillRect(bx, by, 9, bh, bCol);
+        if (s40MediaPlaying) {
+          mediaVisCanvas->drawFastHLine(bx, by, 9, C_WHITE);
         }
       }
     } else if (s40MediaVisMode == 1) {
@@ -6234,13 +6279,15 @@ namespace TestDisplay {
     if (totalSec == 0) totalSec = 180;
     if (s40MediaCurSec > totalSec) s40MediaCurSec = totalSec;
 
+    uint16_t pCol = (s_mediaThemePrimary != 0) ? s_mediaThemePrimary : C_NEON_CYAN;
+
     // 1. Dòng thời gian hiện tại (Trái) & Tổng thời gian (Phải)
     char curBuf[12], totBuf[12];
     snprintf(curBuf, sizeof(curBuf), "%02u:%02u", s40MediaCurSec / 60, s40MediaCurSec % 60);
     snprintf(totBuf, sizeof(totBuf), "%02u:%02u", totalSec / 60, totalSec % 60);
 
     tft->setTextSize(1);
-    tft->setTextColor(C_NEON_CYAN, C_DARK_BG);
+    tft->setTextColor(pCol, C_DARK_BG);
     tft->setCursor(12, 174);
     tft->print(curBuf);
 
@@ -6255,12 +6302,26 @@ namespace TestDisplay {
     int fillW = (int)((long)s40MediaCurSec * sbW / totalSec);
     fillW = constrain(fillW, 0, sbW);
     if (fillW > 0) {
-      tft->fillRoundRect(sbX, sbY, fillW, 4, 2, C_NEON_CYAN);
+      tft->fillRoundRect(sbX, sbY, fillW, 4, 2, pCol);
     }
     // Nút tròn kéo (Thumb Knob) trên Slidebar
     int knobX = sbX + fillW;
     tft->fillCircle(knobX, sbY + 2, 5, C_YELLOW);
     tft->drawCircle(knobX, sbY + 2, 5, C_WHITE);
+
+    // 3. Cập nhật dòng Lời bài hát (Lyric) đồng bộ ngay trên thẻ thông tin bài hát (y = 151) nếu câu hát thay đổi
+    if (s_mediaLyricCount > 0) {
+      int activeIdx = getActiveMediaLyricIndex();
+      if (activeIdx != s_lastActiveLyricIdx && activeIdx >= 0 && activeIdx < s_mediaLyricCount) {
+        s_lastActiveLyricIdx = activeIdx;
+        tft->fillRect(12, 149, W - 24, 14, C_CARD_BG);
+        String lTxt = s_mediaLyrics[activeIdx].text;
+        if (vnStrLen(lTxt) > 34) lTxt = vnSubstr(lTxt, 0, 34);
+        tft->setTextColor(C_YELLOW, C_CARD_BG);
+        tft->setCursor(14, 151);
+        tft->print(lTxt);
+      }
+    }
   }
 
   static void drawMediaPlayerAppScreen(bool fullRedraw = true) {
@@ -6275,31 +6336,129 @@ namespace TestDisplay {
 
     // Nếu đang mở Popup Menu (s40MediaSubState == 1)
     if (s40MediaSubState == 1) {
-      tft->fillRoundRect(12, 38, W - 24, 236, 8, 0x0862);
-      tft->drawRoundRect(12, 38, W - 24, 236, 8, C_YELLOW);
+      tft->fillRoundRect(12, 34, W - 24, 244, 8, 0x0862);
+      tft->drawRoundRect(12, 34, W - 24, 244, 8, C_YELLOW);
       tft->setTextSize(1);
       tft->setTextColor(C_YELLOW, 0x0862);
-      tft->setCursor(20, 48);
+      tft->setCursor(20, 43);
       tft->print("TÙY CHỌN TRÌNH PHÁT NHẠC:");
 
       const char* visNames[3] = { "Đĩa quay Vinyl", "Sóng Hình Sin", "Cột sóng VU Meter" };
-      String opts[5] = {
+      String lyricOpt = "2. Xem lời bài hát (Lyric" + (s_mediaLyricCount > 0 ? (": " + String(s_mediaLyricCount) + " câu)") : ")");
+      String opts[6] = {
         "1. Danh sách bài (" + String(s40MediaTrackCount) + (s40MediaIsOnline ? " bài Online)" : " bài SD)"),
-        "2. Tải nhạc Thẻ nhớ SD",
-        "3. Sử dụng Playlist Online",
-        "4. Hiệu ứng: " + String(visNames[s40MediaVisMode % 3]),
-        "5. Thoát về Menu Chính"
+        lyricOpt,
+        "3. Tải nhạc Thẻ nhớ SD",
+        "4. Sử dụng Playlist Online",
+        "5. Hiệu ứng: " + String(visNames[s40MediaVisMode % 3]),
+        "6. Thoát về Menu Chính"
       };
-      for (int i = 0; i < 5; i++) {
-        int ry = 66 + i * 40;
+      for (int i = 0; i < 6; i++) {
+        int ry = 59 + i * 35;
         bool sel = (i == s40MediaPopupCursor);
-        tft->fillRoundRect(18, ry, W - 36, 34, 6, sel ? 0x218A : 0x0841);
-        tft->drawRoundRect(18, ry, W - 36, 34, 6, sel ? C_NEON_CYAN : 0x2124);
+        tft->fillRoundRect(18, ry, W - 36, 31, 6, sel ? 0x218A : 0x0841);
+        tft->drawRoundRect(18, ry, W - 36, 31, 6, sel ? C_NEON_CYAN : 0x2124);
         tft->setTextColor(sel ? C_YELLOW : C_WHITE, sel ? 0x218A : 0x0841);
-        tft->setCursor(24, ry + 12);
+        tft->setCursor(24, ry + 10);
         tft->print(opts[i]);
       }
       drawSymbianSoftkeys("[OK:Chọn]", "Lên/Xuống", "[EXIT:Đóng]");
+      return;
+    }
+
+    // Nếu đang mở Màn hình Xem Lời Bài Hát Đồng Bộ Karaoke (s40MediaSubState == 5)
+    if (s40MediaSubState == 5) {
+      uint16_t pCol = (s_mediaThemePrimary != 0) ? s_mediaThemePrimary : C_NEON_CYAN;
+      uint16_t aCol = (s_mediaThemeAccent  != 0) ? s_mediaThemeAccent  : C_NEON_PINK;
+
+      if (fullRedraw) {
+        tft->fillRect(0, 22, W, tft->height() - 44, C_DARK_BG);
+        drawSymbianChrome("LỜI BÀI HÁT (LYRIC)", "[MENU:TùyChọn]", "[OK:Phát/Dừng]", "[EXIT:QuayLại]");
+      }
+
+      // 1. Thanh tiêu đề bài hát & thời gian hiện tại (y = 26..52)
+      tft->fillRoundRect(8, 26, W - 16, 26, 5, 0x1128);
+      tft->drawRoundRect(8, 26, W - 16, 26, 5, pCol);
+      String sTitle = (s40MediaTrackCount > 0) ? s40MediaTracks[s40MediaTrackIdx] : "Chưa có bài hát";
+      int sl = sTitle.lastIndexOf('/');
+      if (sl >= 0) sTitle = sTitle.substring(sl + 1);
+      if (vnStrLen(sTitle) > 22) sTitle = vnSubstr(sTitle, 0, 22);
+
+      tft->setTextSize(1);
+      tft->setTextColor(C_YELLOW, 0x1128);
+      tft->setCursor(14, 34);
+      tft->print(sTitle);
+
+      uint16_t totSec = (s40MediaTrackCount > 0) ? s40MediaDurations[s40MediaTrackIdx] : 180;
+      char tBuf[16];
+      snprintf(tBuf, sizeof(tBuf), "%02u:%02u/%02u:%02u", s40MediaCurSec / 60, s40MediaCurSec % 60, totSec / 60, totSec % 60);
+      tft->setTextColor(s40MediaPlaying ? C_NEON_GREEN : C_NEON_AMBER, 0x1128);
+      tft->setCursor(W - 76, 34);
+      tft->print(tBuf);
+
+      // 2. Khung hiển thị Lời bài hát đồng bộ (y = 56..282)
+      tft->fillRoundRect(8, 56, W - 16, 226, 7, C_CARD_BG);
+      tft->drawRoundRect(8, 56, W - 16, 226, 7, aCol);
+
+      if (s_mediaLyricCount <= 0) {
+        tft->setTextColor(C_YELLOW, C_CARD_BG);
+        tft->setCursor(32, 114);
+        tft->print("CHƯA CÓ LỜI BÀI HÁT (LYRIC)");
+        tft->setTextColor(C_SLATE, C_CARD_BG);
+        tft->setCursor(22, 136);
+        tft->print("Khi phát nhạc Zing MP3 từ ứng dụng");
+        tft->setCursor(26, 152);
+        tft->print("DecorSpaceCompanion, lời bài hát");
+        tft->setCursor(28, 168);
+        tft->print("sẽ tự động đồng bộ xuống trạm!");
+        return;
+      }
+
+      int activeIdx = getActiveMediaLyricIndex();
+      int centerIdx = (s_mediaLyricManualScroll >= 0) ? constrain(s_mediaLyricManualScroll, 0, s_mediaLyricCount - 1) : activeIdx;
+      int startIdx = max(0, min(centerIdx - 1, max(0, s_mediaLyricCount - 5)));
+
+      int curY = 63;
+      for (int row = 0; row < 5 && (startIdx + row) < s_mediaLyricCount; row++) {
+        int idx = startIdx + row;
+        bool isCurrent = (idx == activeIdx);
+        bool isSelected = (idx == centerIdx);
+        int boxH = isCurrent ? 50 : 38;
+        if (curY + boxH > 276) break;
+
+        uint16_t bgCol = isCurrent ? 0x1949 : (isSelected ? 0x10A3 : 0x0841);
+        uint16_t brdCol = isCurrent ? C_YELLOW : (isSelected ? pCol : 0x2124);
+        tft->fillRoundRect(14, curY, W - 28, boxH, 5, bgCol);
+        tft->drawRoundRect(14, curY, W - 28, boxH, 5, brdCol);
+
+        // Nhãn mốc thời gian mm:ss góc trái trên
+        uint16_t lSec = (uint16_t)(s_mediaLyrics[idx].timeMs / 1000UL);
+        tft->setTextColor(isCurrent ? pCol : C_SLATE, bgCol);
+        tft->setCursor(20, curY + 5);
+        tft->printf("[%02u:%02u]%s", lSec / 60, lSec % 60, isCurrent ? " ♪ ĐANG HÁT" : "");
+
+        // Tự động ngắt dòng lời bài hát (tối đa 2 dòng cho câu đang hát, 1 dòng cho câu khác)
+        String lineText = s_mediaLyrics[idx].text;
+        uint16_t txtCol = isCurrent ? C_YELLOW : ((idx < activeIdx) ? C_SLATE : C_WHITE);
+        tft->setTextColor(txtCol, bgCol);
+
+        if (isCurrent) {
+          String wrapped[3];
+          int nLines = wrapTextWordBoundary(lineText, 31, wrapped, 3);
+          tft->setCursor(20, curY + 19);
+          tft->print(nLines > 0 ? wrapped[0] : lineText);
+          if (nLines > 1) {
+            tft->setCursor(20, curY + 33);
+            tft->print(wrapped[1]);
+          }
+        } else {
+          if (vnStrLen(lineText) > 31) lineText = vnSubstr(lineText, 0, 31);
+          tft->setCursor(20, curY + 20);
+          tft->print(lineText);
+        }
+
+        curY += boxH + 4;
+      }
       return;
     }
 
@@ -6472,7 +6631,8 @@ namespace TestDisplay {
     tft->setTextSize(1);
     tft->setTextColor(s40MediaIsOnline ? C_NEON_AMBER : C_YELLOW, C_CARD_BG);
     tft->setCursor(14, 120);
-    const char* srcTag = s40MediaIsOnline ? "YOUTUBE" : ((s40MediaTrackCount > 0 && s40MediaFromSd[s40MediaTrackIdx]) ? "THẺ SD" : "MẪU");
+    const char* srcTag = s40MediaIsOnline ? ((s40MediaPlaylistTitle.indexOf("Zing") >= 0) ? "ZING MP3" : "ONLINE")
+                                          : ((s40MediaTrackCount > 0 && s40MediaFromSd[s40MediaTrackIdx]) ? "THẺ SD" : "MẪU");
     tft->printf("BÀI %02d/%02d [%s]", s40MediaTrackIdx + 1, s40MediaTrackCount, srcTag);
 
     int vol = TestAudio::getMusicVolumePct();
@@ -6484,14 +6644,24 @@ namespace TestDisplay {
     tft->setCursor(14, 136);
     tft->print(title);
 
-    const char* visLabels[3] = { "Hiển thị: Đĩa Quay", "Hiển thị: Sóng Sin", "Hiển thị: Cột Sóng" };
-    tft->setTextColor(C_NEON_PINK, C_CARD_BG);
-    tft->setCursor(14, 151);
-    tft->print(visLabels[s40MediaVisMode % 3]);
+    if (s_mediaLyricCount > 0) {
+      int activeIdx = getActiveMediaLyricIndex();
+      s_lastActiveLyricIdx = activeIdx;
+      String lTxt = (activeIdx >= 0 && activeIdx < s_mediaLyricCount) ? s_mediaLyrics[activeIdx].text : "";
+      if (vnStrLen(lTxt) > 34) lTxt = vnSubstr(lTxt, 0, 34);
+      tft->setTextColor(C_YELLOW, C_CARD_BG);
+      tft->setCursor(14, 151);
+      tft->print(lTxt);
+    } else {
+      const char* visLabels[3] = { "Hiển thị: Đĩa Quay", "Hiển thị: Sóng Sin", "Hiển thị: Cột Sóng" };
+      tft->setTextColor(C_NEON_PINK, C_CARD_BG);
+      tft->setCursor(14, 151);
+      tft->print(visLabels[s40MediaVisMode % 3]);
 
-    tft->setTextColor(s40MediaPlaying ? C_NEON_CYAN : C_NEON_AMBER, C_CARD_BG);
-    tft->setCursor(W - 68, 151);
-    tft->print(s40MediaPlaying ? "[ĐANG PHÁT]" : "[TẠM DỪNG] ");
+      tft->setTextColor(s40MediaPlaying ? C_NEON_CYAN : C_NEON_AMBER, C_CARD_BG);
+      tft->setCursor(W - 68, 151);
+      tft->print(s40MediaPlaying ? "[ĐANG PHÁT]" : "[TẠM DỪNG] ");
+    }
 
     // 3. Thời gian & Thanh trượt Slidebar
     drawMediaProgressAndTimeOnly();
@@ -8589,10 +8759,10 @@ namespace TestDisplay {
         }
       } else if (s40MediaSubState == 1) {
         if (keyIndex == 1) { // UP: Lên
-          s40MediaPopupCursor = (s40MediaPopupCursor + 4) % 5;
+          s40MediaPopupCursor = (s40MediaPopupCursor + 5) % 6;
           drawMediaPlayerAppScreen(false);
         } else if (keyIndex == 2) { // DOWN: Xuống
-          s40MediaPopupCursor = (s40MediaPopupCursor + 1) % 5;
+          s40MediaPopupCursor = (s40MediaPopupCursor + 1) % 6;
           drawMediaPlayerAppScreen(false);
         } else if (keyIndex == 0 || keyIndex == 3 || keyIndex == 4) {
           if (s40MediaPopupCursor == 0) {
@@ -8601,13 +8771,20 @@ namespace TestDisplay {
             s40MediaSubState = 2;
             drawMediaPlayerAppScreen(true);
           } else if (s40MediaPopupCursor == 1) {
-            // 2. Tải nhạc từ Thẻ nhớ SD (Dừng online nếu có, quét SD và chuyển nguồn sang SD)
+            // 2. Xem lời bài hát đồng bộ (Lyric Karaoke)
+            s_mediaLyricManualScroll = -1;
+            s40MediaSubState = 5;
+            drawMediaPlayerAppScreen(true);
+          } else if (s40MediaPopupCursor == 2) {
+            // 3. Tải nhạc từ Thẻ nhớ SD (Dừng online nếu có, quét SD và chuyển nguồn sang SD)
             if (s40MediaIsOnline) {
               stopMediaAudioPlayback();
               WebStreamManager::stopAll();
               TestAudio::resetStreamPcm();
               s40MediaIsOnline = false;
               s40MediaPlaylistTitle = "";
+              clearMediaLyrics();
+              invalidateCoverArtCache();
               MemoryScavenger::scavenge(true, "LOAD_SD_MUSIC");
             }
             refreshMediaPlaylist();
@@ -8615,15 +8792,15 @@ namespace TestDisplay {
             s40MediaSubState = 2;
             showSymbianToast("ĐÃ TẢI NHẠC TỪ THẺ SD");
             drawMediaPlayerAppScreen(true);
-          } else if (s40MediaPopupCursor == 2) {
-            // 3. Sử dụng Playlist Online từ PC Companion (DecorSpaceCompanion.exe)
-            requestLatestOnlinePlaylistFromPc();
           } else if (s40MediaPopupCursor == 3) {
-            // 4. Đổi chế độ hiển thị sóng âm (Nhạc vẫn tiếp tục chạy mượt mà!)
+            // 4. Sử dụng Playlist Online từ PC Companion (DecorSpaceCompanion.exe)
+            requestLatestOnlinePlaylistFromPc();
+          } else if (s40MediaPopupCursor == 4) {
+            // 5. Đổi chế độ hiển thị sóng âm (Nhạc vẫn tiếp tục chạy mượt mà!)
             s40MediaVisMode = (s40MediaVisMode + 1) % 3;
             drawMediaPlayerAppScreen(false);
-          } else if (s40MediaPopupCursor == 4) {
-            // 5. Thoát về Menu Chính
+          } else if (s40MediaPopupCursor == 5) {
+            // 6. Thoát về Menu Chính
             s40MediaSubState = 0;
             s40MediaPlaying = false;
             stopMediaAudioPlayback();
@@ -8705,6 +8882,31 @@ namespace TestDisplay {
           drawMediaPlayerAppScreen(true);
         } else if (keyIndex == 6) {
           s40MediaSubState = 2;
+          drawMediaPlayerAppScreen(true);
+        }
+      } else if (s40MediaSubState == 5) {
+        // MÀN HÌNH XEM LỜI BÀI HÁT ĐỒNG BỘ (KARAOKE SYNCED LYRICS)
+        if (keyIndex == 1 || keyIndex == 3) { // UP / LEFT: Cuộn lời bài hát lên
+          if (s_mediaLyricCount > 0) {
+            int cur = (s_mediaLyricManualScroll >= 0) ? s_mediaLyricManualScroll : getActiveMediaLyricIndex();
+            s_mediaLyricManualScroll = max(0, cur - 1);
+            drawMediaPlayerAppScreen(false);
+          }
+        } else if (keyIndex == 2 || keyIndex == 4) { // DOWN / RIGHT: Cuộn lời bài hát xuống
+          if (s_mediaLyricCount > 0) {
+            int cur = (s_mediaLyricManualScroll >= 0) ? s_mediaLyricManualScroll : getActiveMediaLyricIndex();
+            s_mediaLyricManualScroll = min(s_mediaLyricCount - 1, cur + 1);
+            drawMediaPlayerAppScreen(false);
+          }
+        } else if (keyIndex == 0) { // OK: Phát / Tạm dừng & Khóa lại chế độ tự động chạy chữ theo nhạc
+          s_mediaLyricManualScroll = -1;
+          s40MediaPlaying = !s40MediaPlaying;
+          if (s40MediaPlaying) startMediaAudioPlayback();
+          else stopMediaAudioPlayback();
+          drawMediaPlayerAppScreen(false);
+        } else if (keyIndex == 6) { // EXIT: Quay lại màn hình chính Trình phát nhạc
+          s_mediaLyricManualScroll = -1;
+          s40MediaSubState = 0;
           drawMediaPlayerAppScreen(true);
         }
       }
@@ -9881,14 +10083,22 @@ namespace TestDisplay {
       if (currentMode == 12) {
         // A. Nếu đang mở Popup Tùy chọn (s40MediaSubState == 1)
         if (s40MediaSubState == 1) {
-          for (int i = 0; i < 5; i++) {
-            int ry = 66 + i * 40;
-            if (pt.y >= ry && pt.y < ry + 36) {
+          for (int i = 0; i < 6; i++) {
+            int ry = 59 + i * 35;
+            if (pt.y >= ry && pt.y < ry + 32) {
               s40MediaPopupCursor = i;
               onKeypadEvent(0); // Thực thi tùy chọn đó ngay
               return;
             }
           }
+          return;
+        }
+
+        // A2. Nếu đang mở Màn hình Xem Lời Bài Hát (s40MediaSubState == 5)
+        if (s40MediaSubState == 5) {
+          if (pt.y < 140) onKeypadEvent(1);      // Chạm nửa trên: cuộn lời lên
+          else if (pt.y > 180) onKeypadEvent(2); // Chạm nửa dưới: cuộn lời xuống
+          else onKeypadEvent(0);                 // Chạm giữa: Phát/Dừng & Tự cuộn
           return;
         }
 
@@ -10908,9 +11118,10 @@ namespace TestDisplay {
             s40MediaPlaying = false;
             stopMediaAudioPlayback();
           }
-          if (s40MediaSubState == 0) drawMediaPlayerAppScreen(false);
+          if (s40MediaSubState == 0 || s40MediaSubState == 5) drawMediaPlayerAppScreen(false);
         } else {
           if (s40MediaSubState == 0) drawMediaProgressAndTimeOnly();
+          else if (s40MediaSubState == 5) drawMediaPlayerAppScreen(false);
         }
       }
     }
@@ -11916,6 +12127,72 @@ namespace TestDisplay {
   String getOnlineTrackId(int idx) {
     if (idx >= 0 && idx < s40MediaTrackCount) {
       return s40MediaTrackIds[idx];
+    }
+    return "";
+  }
+
+  void setOnlineCoverArtRgb565(const uint8_t* rawBytes, size_t len, uint16_t primaryColor, uint16_t accentColor) {
+    if (!rawBytes || len < 64 * 64 * 2) return;
+    if (!s_cachedCoverArt) {
+      if (psramFound()) s_cachedCoverArt = (uint16_t*)ps_malloc(64 * 64 * sizeof(uint16_t));
+      if (!s_cachedCoverArt) s_cachedCoverArt = (uint16_t*)malloc(64 * 64 * sizeof(uint16_t));
+    }
+    if (!s_cachedCoverArt) return;
+
+    memcpy(s_cachedCoverArt, rawBytes, 64 * 64 * sizeof(uint16_t));
+    s_cachedCoverValid = true;
+    s_onlineCoverArtValid = true;
+    s_onlineCoverTrackIdx = s40MediaTrackIdx;
+    s_cachedCoverTrackIdx = s40MediaTrackIdx;
+
+    if (primaryColor != 0) s_mediaThemePrimary = primaryColor;
+    if (accentColor  != 0) s_mediaThemeAccent  = accentColor;
+
+    Serial.printf("💿 [VINYL THUMBNAIL] Đã cập nhật ảnh bìa 64x64 RGB565 cho Đĩa Vinyl bài #%d (Theme: 0x%04X / 0x%04X)\n",
+                  s40MediaTrackIdx + 1, s_mediaThemePrimary, s_mediaThemeAccent);
+    if (currentMode == 12 && !isScreenSleeping) {
+      if (s40MediaSubState == 0) {
+        drawMediaTopVisualizerOnly();
+        drawMediaProgressAndTimeOnly();
+      } else if (s40MediaSubState == 5) {
+        drawMediaPlayerAppScreen(false);
+      }
+    }
+  }
+
+  void setMediaLyrics(const uint32_t timesMs[], const String lines[], int count, uint16_t primaryColor, uint16_t accentColor) {
+    s_mediaLyricCount = constrain(count, 0, MAX_MEDIA_LYRIC_LINES);
+    s_mediaLyricManualScroll = -1;
+    s_lastActiveLyricIdx = -1;
+    for (int i = 0; i < s_mediaLyricCount; i++) {
+      s_mediaLyrics[i].timeMs = timesMs ? timesMs[i] : (uint32_t)(i * 4000UL);
+      s_mediaLyrics[i].text   = lines ? lines[i] : "";
+    }
+    if (primaryColor != 0) s_mediaThemePrimary = primaryColor;
+    if (accentColor  != 0) s_mediaThemeAccent  = accentColor;
+
+    Serial.printf("🎤 [MEDIA LYRICS] Đã nạp %d câu lời bài hát đồng bộ thời gian (.lrc)\n", s_mediaLyricCount);
+    if (currentMode == 12 && !isScreenSleeping) {
+      drawMediaPlayerAppScreen(false);
+    }
+  }
+
+  void clearMediaLyrics() {
+    s_mediaLyricCount = 0;
+    s_mediaLyricManualScroll = -1;
+    s_lastActiveLyricIdx = -1;
+    s_mediaThemePrimary = C_NEON_CYAN;
+    s_mediaThemeAccent  = C_NEON_PINK;
+  }
+
+  int getMediaLyricsCount() {
+    return s_mediaLyricCount;
+  }
+
+  String getCurrentMediaLyricLine() {
+    int idx = getActiveMediaLyricIndex();
+    if (idx >= 0 && idx < s_mediaLyricCount) {
+      return s_mediaLyrics[idx].text;
     }
     return "";
   }

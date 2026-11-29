@@ -46,6 +46,8 @@ def build_exe():
         "--hidden-import=PIL",
         "--hidden-import=PIL.Image",
         "--hidden-import=PIL.ImageDraw",
+        "--hidden-import=PIL.ImageEnhance",
+        "--hidden-import=zingmp3_helper",
         "--hidden-import=tkinter",
         "--hidden-import=tkinter.ttk",
         "--hidden-import=tkinter.messagebox",

@@ -46,6 +46,16 @@ logger = logging.getLogger("Transcoder")
 
 # Đường dẫn thư mục và cấu hình
 SCRIPT_DIR = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
+COMPANION_DIR = SCRIPT_DIR.parent / "companion"
+if str(COMPANION_DIR) not in sys.path and COMPANION_DIR.exists():
+    sys.path.insert(0, str(COMPANION_DIR))
+
+try:
+    from zingmp3_helper import zing_client, push_track_metadata_to_esp32
+    HAS_ZING_HELPER = True
+except Exception as _ze:
+    logger.warning(f"Chưa nạp zingmp3_helper: {_ze}")
+    HAS_ZING_HELPER = False
 CONFIG_FILE = SCRIPT_DIR / "transcoder_config.json"
 
 def load_config():
@@ -280,9 +290,9 @@ class StreamSession:
                 "duration": 0
             }
 
-        # 1B. Nếu là đường link trực tiếp tới tệp video/âm thanh trên mạng (MP4, M3U8, MKV, MP3, WAV, v.v...)
+        # 1B. Nếu là đường link trực tiếp tới tệp video/âm thanh trên mạng (MP4, M3U8, MKV, MP3, WAV, hoặc CDN Zing MP3 zmdcdn.me)
         clean_url = url.split("?")[0].lower()
-        if any(clean_url.endswith(ext) for ext in [".mp4", ".m3u8", ".mkv", ".webm", ".avi", ".mov", ".flv", ".ts", ".mp3", ".wav"]):
+        if any(clean_url.endswith(ext) for ext in [".mp4", ".m3u8", ".mkv", ".webm", ".avi", ".mov", ".flv", ".ts", ".mp3", ".wav"]) or "zmdcdn.me/" in clean_url:
             title = url.split("?")[0].split("/")[-1] or ("Audio Stream" if audio_only else "Video Stream")
             logger.info(f"Phát hiện URL luồng tệp trực tiếp: {url}")
             return {
@@ -293,6 +303,29 @@ class StreamSession:
                 "thumbnail": "",
                 "duration": 0
             }
+
+        # 1C. Nếu là mã bài hát Zing MP3 ("zingmp3:<encodeId>") hoặc link zingmp3.vn/bai-hat/...
+        if url.startswith("zingmp3:") or "zingmp3.vn/" in url:
+            song_id = ""
+            if url.startswith("zingmp3:"):
+                song_id = url.split(":", 1)[1].strip()
+            else:
+                m_z = re.search(r"/([A-Za-z0-9]{8,14})\.html", url)
+                if m_z:
+                    song_id = m_z.group(1)
+            if song_id and HAS_ZING_HELPER:
+                z_stream = zing_client.get_stream_url(song_id)
+                z_info = zing_client.get_song_info(song_id)
+                if z_stream:
+                    logger.info(f"🎵 [ZING MP3] Đã lấy direct stream MP3 cho ID={song_id}: {z_stream[:80]}...")
+                    return {
+                        "title": z_info.get("title") or f"ZingMP3 {song_id}",
+                        "is_local": False,
+                        "video_url": "",
+                        "audio_url": z_stream,
+                        "thumbnail": z_info.get("thumbnail", ""),
+                        "duration": z_info.get("duration", 200)
+                    }
 
         # 2. Sử dụng yt-dlp để trích xuất đồng thời Metadata và Direct Stream URLs trong 1 lượt gọi
         title = "Audio Stream" if audio_only else "Video Stream"
@@ -1190,7 +1223,21 @@ class PlaylistManager:
             self.state = "buffering"
             self.is_playing = True
 
-            logger.info(f"🎵 Bắt đầu nạp & phát bài online #{index+1}/{len(self.tracks)}: \"{track['title']}\" ({track['url']})")
+            # Nếu là bài hát Zing MP3: lấy fresh direct MP3 stream URL (tránh hết hạn token CDN)
+            play_url = track.get("url", "")
+            if (track.get("source") == "zingmp3" or play_url.startswith("zingmp3:")) and HAS_ZING_HELPER:
+                z_id = track.get("id") or (play_url.split(":", 1)[1] if ":" in play_url else "")
+                if z_id:
+                    fresh_url = zing_client.get_stream_url(z_id)
+                    if fresh_url:
+                        play_url = fresh_url
+                        track["stream_url"] = fresh_url
+                    else:
+                        # Fallback qua yt-dlp ytsearch nếu bài hát bị giới hạn VIP trên Zing
+                        q_fb = f"ytsearch1:{track.get('title', '')} official audio"
+                        play_url = q_fb
+
+            logger.info(f"🎵 Bắt đầu nạp & phát bài online #{index+1}/{len(self.tracks)}: \"{track['title']}\" ({play_url})")
 
             # Đảm bảo ESP32 đã có danh sách Online Playlist này (nếu vừa reboot hoặc mất trạng thái online)
             try:
@@ -1220,10 +1267,18 @@ class PlaylistManager:
             except Exception:
                 pass
 
+            # Đẩy đồng bộ Thumbnail 64x64 RGB565 (cho đĩa Vinyl xoay), Theme màu chủ đạo và Lời bài hát (.lrc) xuống Trạm ESP32
+            if HAS_ZING_HELPER and self.esp_ip:
+                threading.Thread(
+                    target=push_track_metadata_to_esp32,
+                    args=(self.esp_ip, track, zing_client),
+                    daemon=True
+                ).start()
+
             cfg = load_config()
             # Bắt đầu stream Audio-Only (không truyền video, không chuyển Mode 17)
             res = self.session.start(
-                url=track["url"],
+                url=play_url,
                 esp_ip=self.esp_ip,
                 fps=15,
                 resolution="240x240",
@@ -1236,6 +1291,59 @@ class PlaylistManager:
                 "status": "ok",
                 "index": index,
                 "track": track
+            }
+
+    def search_and_play_zing(self, query, esp_ip=None, limit=12):
+        """Tìm kiếm bài hát trên Zing MP3, nạp danh sách phát kèm Thumbnail Vinyl + Lyric xuống Trạm ESP32 và phát ngay bài đầu tiên."""
+        with self.lock:
+            if not HAS_ZING_HELPER:
+                return {"status": "error", "error": "Module zingmp3_helper chưa sẵn sàng"}
+            q = (query or "").strip()
+            if not q:
+                return {"status": "error", "error": "Vui lòng nhập tên bài hát hoặc ca sĩ cần tìm trên Zing MP3"}
+
+            if esp_ip:
+                self.esp_ip = esp_ip.strip()
+
+            found = zing_client.search_songs(q, limit=limit)
+            if not found:
+                return {"status": "error", "error": f"Không tìm thấy bài hát nào trên Zing MP3 cho từ khóa: {q}"}
+
+            tracks = []
+            for item in found:
+                s_id = item.get("id", "")
+                tracks.append({
+                    "id": s_id,
+                    "title": item.get("title", "Bài hát Zing MP3"),
+                    "raw_title": item.get("raw_title", ""),
+                    "artist": item.get("artist", ""),
+                    "duration": int(item.get("duration") or 200),
+                    "duration_str": item.get("duration_str", "3:20"),
+                    "url": f"zingmp3:{s_id}",
+                    "thumbnail": item.get("thumbnail", ""),
+                    "source": "zingmp3"
+                })
+
+            p_data = {
+                "playlist_name": f"Zing MP3: {tracks[0]['raw_title'] or q}",
+                "playlist_url": f"https://zingmp3.vn/tim-kiem/tat-ca?q={urllib.parse.quote(q)}",
+                "cover_url": tracks[0].get("thumbnail", ""),
+                "tracks": tracks
+            }
+            self._apply_playlist_data(p_data, self.esp_ip)
+            try:
+                self.save_to_json(custom_name=p_data["playlist_name"])
+            except Exception:
+                pass
+
+            play_res = self.play_track(0)
+            return {
+                "status": "ok",
+                "playlist_name": self.playlist_name,
+                "count": len(tracks),
+                "current_track": tracks[0],
+                "tracks": tracks,
+                "play_result": play_res
             }
 
     def next_track(self):
@@ -1461,25 +1569,26 @@ HTML_DASHBOARD = """
       </div>
     </div>
 
-    <!-- Thẻ Phát Nhạc YouTube Online (Mode 12 Audio-Only) -->
+    <!-- Thẻ Phát Nhạc Zing MP3 & YouTube Online (Mode 12 Audio-Only) -->
     <div class="card" style="border: 1px solid rgba(245, 158, 11, 0.35);">
       <div class="card-title" style="color: var(--amber);">
-        🎵 Phát Nhạc YouTube Online (Giao Diện Trình Phát Nhạc Nokia Mode 12)
+        🎵 Trình Phát Nhạc Trực Tuyến Zing MP3 & YouTube (Đĩa Vinyl & Lyric Mode 12)
       </div>
       <p style="font-size: 0.78rem; color: var(--subtext); margin-bottom: 12px; line-height: 1.4;">
-        Nhập link YouTube Playlist hoặc Album. PC Transcoder sẽ trích xuất trực tiếp luồng Audio PCM 16kHz đẩy xuống ESP32. 
-        Màn hình trạm sẽ hiển thị <strong>Trình phát nhạc Symbian S40 (Đĩa than Vinyl, Sóng âm FFT VU, Tiến trình mm:ss)</strong> mà không chuyển sang chế độ Stream Video!
+        Nhập <strong>Tên bài hát / Ca sĩ (Zing MP3)</strong> hoặc link YouTube Playlist. DecorSpaceCompanion sẽ tự động lấy nhạc, cắt ảnh bìa bài hát vào <strong>Đĩa than Vinyl đang xoay</strong>, trích xuất màu chủ đạo và đồng bộ <strong>Lời bài hát (Lyric Karaoke)</strong> xuống Trạm Decor!
       </p>
       <div class="form-group">
-        <label>Đường link YouTube Playlist / Video Mix:</label>
+        <label>Tìm bài hát Zing MP3 hoặc dán link YouTube Playlist:</label>
         <div style="display:flex; gap:8px;">
-          <input type="text" id="playlist_url" placeholder="https://www.youtube.com/playlist?list=... hoặc link video đơn">
-          <button id="btn-load-playlist" class="btn btn-warning" style="white-space:nowrap;" onclick="loadPlaylist()">📥 Nạp Playlist Vào Trạm</button>
+          <input type="text" id="playlist_url" placeholder="Nhập tên bài hát (VD: Nơi Này Có Anh, Lạc Trôi...) hoặc link YouTube/ZingMP3">
+          <button id="btn-load-playlist" class="btn btn-warning" style="white-space:nowrap;" onclick="loadPlaylist()">🎵 Tìm & Phát Lên Trạm</button>
         </div>
         <div id="pl-load-msg" style="margin-top:6px; font-size:0.75rem; color:#94a3b8; min-height: 16px;"></div>
         <div class="quick-chips">
-          <span class="chip" onclick="setPlaylistUrl('https://www.youtube.com/playlist?list=PL4fGSIFgk533K29Wwt9o-j6f0b4oHwT7V')">🎶 Chill Lofi Beats (Sample Playlist)</span>
-          <span class="chip" onclick="setPlaylistUrl('https://www.youtube.com/playlist?list=PLOzDu-MXXL3gvdq1tZ2F18y0_m59C7G7p')">☕ Acoustic Coffee Morning</span>
+          <span class="chip" onclick="setPlaylistUrl('Nơi Này Có Anh Sơn Tùng M-TP')">💿 Zing MP3: Nơi Này Có Anh</span>
+          <span class="chip" onclick="setPlaylistUrl('Đợi Chờ Là Hạnh Phúc')">💿 Zing MP3: Đợi Chờ Là Hạnh Phúc</span>
+          <span class="chip" onclick="setPlaylistUrl('Chúng Ta Của Hiện Tại')">💿 Zing MP3: Chúng Ta Của Hiện Tại</span>
+          <span class="chip" onclick="setPlaylistUrl('https://www.youtube.com/playlist?list=PL4fGSIFgk533K29Wwt9o-j6f0b4oHwT7V')">🎶 Chill Lofi Beats (YT)</span>
         </div>
       </div>
 
@@ -2352,13 +2461,59 @@ def api_playlist_load():
     url = data.get("url", "").strip()
     esp_ip = data.get("esp_ip", session.esp_ip).strip()
     if not url:
-        return jsonify({"status": "error", "error": "Thiếu URL playlist YouTube"}), 400
+        return jsonify({"status": "error", "error": "Thiếu URL playlist hoặc tên bài hát"}), 400
     try:
+        # Nếu người dùng nhập tên bài hát hoặc link Zing MP3 -> Tự động tìm & phát từ Zing MP3
+        if not url.startswith("http") or "zingmp3.vn" in url:
+            q = url
+            if "zingmp3.vn" in url and "q=" in url:
+                q = urllib.parse.unquote(url.split("q=", 1)[1].split("&")[0])
+            res = playlist_mgr.search_and_play_zing(q, esp_ip)
+            return jsonify(res)
         res = playlist_mgr.load_playlist(url, esp_ip)
         return jsonify(res)
     except Exception as e:
         logger.error(f"Lỗi tải playlist: {e}", exc_info=True)
         return jsonify({"status": "error", "error": str(e)}), 500
+
+
+@app.route("/api/zing/search_play", methods=["POST", "GET", "OPTIONS"])
+def api_zing_search_play():
+    if request.method == "OPTIONS":
+        return "", 204
+    data = (request.get_json(silent=True) or {}) if request.method == "POST" else {}
+    query = (data.get("query") or request.args.get("query") or data.get("q") or request.args.get("q") or "").strip()
+    esp_ip = (data.get("esp_ip") or request.args.get("esp_ip") or session.esp_ip).strip()
+    limit = int(data.get("limit") or request.args.get("limit") or 12)
+    if not query:
+        return jsonify({"status": "error", "error": "Thiếu tên bài hát/ca sĩ (query)"}), 400
+    try:
+        res = playlist_mgr.search_and_play_zing(query, esp_ip=esp_ip, limit=limit)
+        return jsonify(res)
+    except Exception as e:
+        logger.error(f"Lỗi api_zing_search_play: {e}", exc_info=True)
+        return jsonify({"status": "error", "error": str(e)}), 500
+
+
+@app.route("/api/zing/lyrics", methods=["GET", "POST", "OPTIONS"])
+def api_zing_lyrics():
+    if request.method == "OPTIONS":
+        return "", 204
+    idx = playlist_mgr.current_index
+    if 0 <= idx < len(playlist_mgr.tracks):
+        t = playlist_mgr.tracks[idx]
+        if HAS_ZING_HELPER and not t.get("lyrics"):
+            t["lyrics"] = zing_client.get_synced_lyrics(
+                song_id=t.get("id", "") if t.get("source") == "zingmp3" else "",
+                title=t.get("raw_title") or t.get("title", ""),
+                artist=t.get("artist", "")
+            )
+        return jsonify({
+            "status": "ok",
+            "title": t.get("title", ""),
+            "lines": t.get("lyrics") or []
+        })
+    return jsonify({"status": "empty", "lines": []})
 
 @app.route("/api/playlist/play", methods=["POST", "OPTIONS"])
 def api_playlist_play():

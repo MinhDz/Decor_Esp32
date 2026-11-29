@@ -174,8 +174,22 @@ MCP_TOOL_DEFINITIONS = [
         }
     },
     {
+        "name": "pc.music.play_zing",
+        "description": "Tìm kiếm và phát nhạc trực tuyến từ Zing MP3 xuống Trạm Decor ESP32 (Mode 12). Tự động lấy nhạc, hiển thị ảnh bìa bài hát trên đĩa quay Vinyl, đồng bộ màu chủ đạo và tải lời bài hát (Lyric) theo thời gian thực khi người dùng nói 'Mở bài [Tên bài hát]' hoặc 'Phát bài hát [Tên bài]'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Tên bài hát hoặc tên bài hát kèm ca sĩ cần phát trên Trạm Decor (ví dụ: 'Nơi Này Có Anh', 'Lạc Trôi Sơn Tùng', 'Đợi Chờ Là Hạnh Phúc')."
+                }
+            },
+            "required": ["query"]
+        }
+    },
+    {
         "name": "pc.browser.open_youtube",
-        "description": "Mở YouTube bằng trình duyệt trên máy tính PC. Có thể tìm kiếm bài hát/video theo từ khóa hoặc mở trang chủ YouTube.",
+        "description": "Mở YouTube bằng trình duyệt trên màn hình máy tính PC (chỉ dùng khi người dùng nói rõ 'mở YouTube trên máy tính/trình duyệt'). Nếu người dùng chỉ nói 'Mở bài hát X' để nghe nhạc trên trạm thì ưu tiên dùng pc.music.play_zing.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -566,10 +580,56 @@ def pc_open_url(url_or_query: str) -> dict:
         return {"status": "error", "success": False, "message": f"Lỗi mở trình duyệt: {e}"}
 
 
-def execute_pc_action(action: str, params: dict = None) -> dict:
+def pc_play_zing_music(query: str, esp32_ip: str = "192.168.1.82") -> dict:
+    """Tìm kiếm bài hát trên Zing MP3 và phát xuống Trạm Decor ESP32 kèm ảnh đĩa Vinyl và lời bài hát."""
+    q = (query or "").strip()
+    if not q:
+        return {"status": "error", "success": False, "message": "Chưa cung cấp tên bài hát cần phát."}
+    ip = (esp32_ip or "").strip() or "192.168.1.82"
+    try:
+        payload = json.dumps({"query": q, "esp_ip": ip, "limit": 12}).encode("utf-8")
+        req = urllib.request.Request(
+            "http://127.0.0.1:5050/api/zing/search_play",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if data.get("status") == "ok":
+                first_track = (data.get("tracks") or [{}])[0]
+                song_title = first_track.get("title") or q
+                logger.info(f"🎵 [ZING MP3 MCP] Đang phát trên trạm ({ip}): {song_title}")
+                return {
+                    "status": "ok",
+                    "success": True,
+                    "song": song_title,
+                    "message": f"Đã tìm thấy và đang phát bài hát {song_title} từ Zing MP3 trên Trạm Decor kèm đĩa Vinyl và lời bài hát."
+                }
+            else:
+                return {
+                    "status": "error",
+                    "success": False,
+                    "message": data.get("error") or f"Không tìm thấy bài hát '{q}' trên Zing MP3."
+                }
+    except Exception as e:
+        logger.error(f"Lỗi phát nhạc Zing MP3 qua Transcoder: {e}")
+        return {
+            "status": "error",
+            "success": False,
+            "message": f"Không thể kết nối tới dịch vụ phát nhạc Zing MP3 trên Companion (cổng 5050): {e}"
+        }
+
+
+def execute_pc_action(action: str, params: dict = None, esp32_ip: str = "192.168.1.82") -> dict:
     """Bộ điều phối thực thi các lệnh điều khiển PC."""
     params = params or {}
     act = (action or "").strip().lower()
+
+    if act in ("play_zing", "pc.music.play_zing", "self.media.play_zing", "zingmp3"):
+        query = params.get("query") or params.get("song") or params.get("title") or ""
+        target_ip = params.get("esp_ip") or esp32_ip or "192.168.1.82"
+        return pc_play_zing_music(str(query), esp32_ip=target_ip)
 
     if act in ("schedule_shutdown", "pc.system.schedule_shutdown", "shutdown"):
         cancel = bool(params.get("cancel", False))
@@ -697,15 +757,15 @@ def execute_mcp_tool(tool_name: str, arguments: dict, esp32_ip: str = "") -> dic
     name = (tool_name or "").strip()
     args = arguments if isinstance(arguments, dict) else {}
 
-    if name.startswith("pc."):
-        return execute_pc_action(name, args)
+    if name.startswith("pc.") or name == "self.media.play_zing":
+        return execute_pc_action(name, args, esp32_ip=esp32_ip)
 
     if name.startswith("self.") or name == "get_daily_news":
         return execute_station_mcp_tool(esp32_ip, name, args)
 
     # Nếu tên rút gọn của lệnh PC
-    if name in ("schedule_shutdown", "power_control", "get_clipboard", "set_clipboard", "open_app", "open_youtube", "open_url"):
-        return execute_pc_action(name, args)
+    if name in ("play_zing", "schedule_shutdown", "power_control", "get_clipboard", "set_clipboard", "open_app", "open_youtube", "open_url"):
+        return execute_pc_action(name, args, esp32_ip=esp32_ip)
 
     return {"status": "error", "success": False, "message": f"Không tìm thấy công cụ MCP: {name}"}
 

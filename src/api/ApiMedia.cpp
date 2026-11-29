@@ -227,6 +227,8 @@ namespace ApiMedia {
     doc["mic_level"]   = TestAudio::getLastMicLevelPct();
     doc["ui_theme"]    = TestDisplay::getUiThemeIdx();
     doc["current_mode"] = TestDisplay::getCurrentMode();
+    doc["lyric_count"] = TestDisplay::getMediaLyricsCount();
+    doc["current_lyric"] = TestDisplay::getCurrentMediaLyricLine();
 
     JsonArray specArr = doc["spectrum"].to<JsonArray>();
     const uint8_t* spec16 = TestAudio::getMicSpectrum16();
@@ -535,7 +537,75 @@ namespace ApiMedia {
 
   void handleOnlinePlaylistClear(WebServer& server) {
     TestDisplay::clearOnlinePlaylist();
+    TestDisplay::clearMediaLyrics();
     server.send(200, "application/json", "{\"status\":\"ok\",\"message\":\"Cleared online playlist, reverted to SD card\"}");
+  }
+
+  static uint8_t* s_coverRawUploadBuf = nullptr;
+  static size_t   s_coverRawUploadLen = 0;
+
+  void handleMediaCoverRawUpload(WebServer& server) {
+    HTTPUpload& upload = server.upload();
+    if (upload.status == UPLOAD_FILE_START) {
+      if (!s_coverRawUploadBuf) {
+        if (psramFound()) s_coverRawUploadBuf = (uint8_t*)ps_malloc(8192);
+        if (!s_coverRawUploadBuf) s_coverRawUploadBuf = (uint8_t*)malloc(8192);
+      }
+      s_coverRawUploadLen = 0;
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+      if (s_coverRawUploadBuf && s_coverRawUploadLen + upload.currentSize <= 8192) {
+        memcpy(s_coverRawUploadBuf + s_coverRawUploadLen, upload.buf, upload.currentSize);
+        s_coverRawUploadLen += upload.currentSize;
+      }
+    } else if (upload.status == UPLOAD_FILE_END) {
+      if (s_coverRawUploadBuf && s_coverRawUploadLen == 8192) {
+        uint16_t c1 = server.hasArg("c1") ? (uint16_t)server.arg("c1").toInt() : 0;
+        uint16_t c2 = server.hasArg("c2") ? (uint16_t)server.arg("c2").toInt() : 0;
+        TestDisplay::setOnlineCoverArtRgb565(s_coverRawUploadBuf, 8192, c1, c2);
+      }
+    }
+  }
+
+  void handleMediaCoverRawFinish(WebServer& server) {
+    uint16_t c1 = server.hasArg("c1") ? (uint16_t)server.arg("c1").toInt() : 0;
+    uint16_t c2 = server.hasArg("c2") ? (uint16_t)server.arg("c2").toInt() : 0;
+    if (s_coverRawUploadLen < 8192 && server.hasArg("plain")) {
+      const String& body = server.arg("plain");
+      if (body.length() >= 8192) {
+        TestDisplay::setOnlineCoverArtRgb565((const uint8_t*)body.c_str(), 8192, c1, c2);
+      }
+    }
+    s_coverRawUploadLen = 0;
+    server.send(200, "application/json", "{\"status\":\"ok\"}");
+  }
+
+  void handleMediaLyricsSet(WebServer& server) {
+    if (!server.hasArg("plain")) {
+      server.send(400, "application/json", "{\"error\":\"Missing body\"}");
+      return;
+    }
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, server.arg("plain"));
+    if (err) {
+      server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+      return;
+    }
+
+    uint16_t c1 = doc["primary_color"] | 0;
+    uint16_t c2 = doc["accent_color"]  | 0;
+    JsonArray arr = doc["lines"].as<JsonArray>();
+    int count = min((int)arr.size(), 96);
+    static uint32_t s_lyricTimes[96];
+    static String   s_lyricTexts[96];
+
+    for (int i = 0; i < count; i++) {
+      JsonObject item = arr[i];
+      s_lyricTimes[i] = item["t"] | (uint32_t)(i * 4000UL);
+      s_lyricTexts[i] = item["txt"] | "";
+    }
+
+    TestDisplay::setMediaLyrics(s_lyricTimes, s_lyricTexts, count, c1, c2);
+    server.send(200, "application/json", "{\"status\":\"ok\",\"count\":" + String(count) + "}");
   }
 
   // ================================================================
@@ -763,12 +833,14 @@ namespace ApiMedia {
     server.on("/api/images/select", HTTP_POST, [&server]() { handleSelectImage(server); });
     server.on("/api/littlefs/upload", HTTP_POST, [&server]() { handleLittleFsUpload(server); }, [&server]() { handleLittleFsUploadChunk(server); });
 
-    // 2. Trình Phát Nhạc (/Musics trên Thẻ SD & YouTube Online Playlist)
+    // 2. Trình Phát Nhạc (/Musics trên Thẻ SD & Zing MP3 / YouTube Online Playlist)
     server.on("/api/media/status", HTTP_GET, [&server]() { handleMediaStatus(server); });
     server.on("/api/media/list", HTTP_GET, [&server]() { handleMediaList(server); });
     server.on("/api/media/control", HTTP_POST, [&server]() { handleMediaControl(server); });
     server.on("/api/media/playlist/set", HTTP_POST, [&server]() { handleOnlinePlaylistSet(server); });
     server.on("/api/media/playlist/clear", HTTP_POST, [&server]() { handleOnlinePlaylistClear(server); });
+    server.on("/api/media/cover_raw", HTTP_POST, [&server]() { handleMediaCoverRawFinish(server); }, [&server]() { handleMediaCoverRawUpload(server); });
+    server.on("/api/media/lyrics", HTTP_POST, [&server]() { handleMediaLyricsSet(server); });
     server.on("/api/media/upload", HTTP_POST, [&server]() { handleMediaUploadFinish(server); }, [&server]() { handleMediaUploadChunk(server); });
     server.on("/api/media/delete", HTTP_POST, [&server]() { handleMediaDelete(server); });
     server.on("/api/media/stream", HTTP_GET, [&server]() { handleMediaStream(server); });
