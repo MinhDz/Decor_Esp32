@@ -85,6 +85,12 @@ namespace TestDisplay {
   static uint8_t currentMode = 0;
   static uint8_t hudStyle = 1;
   static void switchModeSafe(uint8_t targetMode);
+  static void pushCurrentNavState();
+  static void navigateToMode(uint8_t targetMode, int initSubState = -1);
+  static void navigateBackFromAppRoot();
+  static uint8_t s_mediaPrevSubState = 0;
+  static int s_memParentDirCursor = 0;
+  static uint8_t s_memReturnSubState = 1;
 
   static int s40MenuCursor = 0;       // 0..11 trên lưới 4x3
   static int s40WallpaperCursor = 0;
@@ -3157,11 +3163,11 @@ namespace TestDisplay {
       del.drawChrome = [](const char* t, const char* l, const char* m, const char* r) { drawSymbianChrome(t, l, m, r); };
       del.drawThemedBox = [](int x, int y, int w, int h, bool s) { drawThemedBox(x, y, w, h, s); };
       del.showToast = [](const String& msg, unsigned long d) { showSymbianToast(msg, d); };
-      del.onExit = []() { currentMode = 4; refreshActiveScreen(); };
+      del.onExit = []() { navigateBackFromAppRoot(); };
       del.refreshScreen = []() { refreshActiveScreen(); };
       del.setBrightness = [](int b) { setBacklightBrightness(b); };
       del.applyTheme = [](int t) { applyS40UiTheme(t); };
-      del.switchMode = [](int m) { currentMode = m; refreshActiveScreen(); };
+      del.switchMode = [](int m) { navigateToMode((uint8_t)m); };
       del.getEmojiName = []() { return getEmojiStateName(); };
       del.cycleEmojiStyle = [](int d) { cycleEmojiStyle(d); };
       del.getEmojiStyleName = []() { return getEmojiStyleName(); };
@@ -5563,41 +5569,9 @@ namespace TestDisplay {
     }
     invalidateCoverArtCache();
     s40MediaTrackCount = 0;
-    // 0. Quét thư mục /recording trên Thẻ nhớ SD (Chứa các bản ghi âm từ Mic INMP441)
+    // 1. Chỉ quét thư mục /Musics và thư mục gốc trên Thẻ nhớ SD (KHÔNG quét thư mục /recording)
     if (TestSDCard::isMounted()) {
       if (StorageDriver::lock(pdMS_TO_TICKS(150))) {
-        if (!SD.exists("/recording")) {
-          SD.mkdir("/recording");
-        }
-        File rDir = SD.open("/recording");
-        if (rDir && rDir.isDirectory()) {
-          File f = rDir.openNextFile();
-          while (f && s40MediaTrackCount < 18) {
-            if (!f.isDirectory()) {
-              String fn = String(f.name());
-              int sl = fn.lastIndexOf('/');
-              if (sl >= 0) fn = fn.substring(sl + 1);
-              String low = fn;
-              low.toLowerCase();
-              if (low.endsWith(".wav") || low.endsWith(".mp3")) {
-                size_t fsz = f.size();
-                if (fsz > 128) {
-                  s40MediaTracks[s40MediaTrackCount] = fn;
-                  s40MediaFileSizes[s40MediaTrackCount] = fsz;
-                  uint16_t estSec = (fsz > 44) ? max((size_t)3, (fsz - 44) / 32000) : 10;
-                  s40MediaDurations[s40MediaTrackCount] = estSec;
-                  s40MediaFromSd[s40MediaTrackCount] = true;
-                  s40MediaTrackCount++;
-                }
-              }
-            }
-            f.close();
-            f = rDir.openNextFile();
-          }
-          rDir.close();
-        }
-
-        // 1. Quét tiếp thư mục /Musics tồn tại trên Thẻ nhớ MicroSD
         if (!SD.exists("/Musics")) {
           SD.mkdir("/Musics");
         }
@@ -6779,7 +6753,7 @@ namespace TestDisplay {
       del.drawChrome = [](const char* t, const char* l, const char* m, const char* r) { drawSymbianChrome(t, l, m, r); };
       del.drawSoftkeys = [](const char* l, const char* m, const char* r) { drawSymbianSoftkeys(l, m, r); };
       del.showToast = [](const String& msg, unsigned long d) { showSymbianToast(msg, d); };
-      del.onExit = []() { currentMode = 4; refreshActiveScreen(); };
+      del.onExit = []() { navigateBackFromAppRoot(); };
       del.wakeScreen = []() { isScreenSleeping = false; lastUserActivityMs = millis(); setBacklightBrightness(100); };
       del.refreshScreen = []() { refreshActiveScreen(); };
       del.getDateTime = [](int& hr, int& mn, int& sc, int& wd, int& dy, int& mo, int& yr) {
@@ -6919,7 +6893,7 @@ namespace TestDisplay {
       SpaceOS_GameCenter::setShellCallbacks(
         [](const char* t, const char* l, const char* m, const char* r) { drawSymbianChrome(t, l, m, r); },
         [](int x, int y, int w, int h, bool s) { drawThemedBox(x, y, w, h, s); },
-        []() { currentMode = 4; refreshActiveScreen(); }
+        []() { navigateBackFromAppRoot(); }
       );
     }
   }
@@ -7356,6 +7330,151 @@ namespace TestDisplay {
     tft->print("Len/Xuong: Chi so | Trai/Phai: Gio");
   }
 
+  // ============================================================================
+  // ỨNG DỤNG 17: GIÁM SÁT VIBE CODING / AGENT IDE (CHẾ ĐỘ 20)
+  // Hiển thị tiến độ, Focus hiện tại & Danh sách Task mà Agent đang thực hiện
+  // ============================================================================
+  static const int MAX_AGENT_VIBE_TASKS = 12;
+  static String  s_agentIdeName      = "ANTIGRAVITY IDE";
+  static String  s_agentProjectName  = "Decor_Esp32";
+  static String  s_agentStatusStr    = "CHỜ DỮ LIỆU";
+  static String  s_agentFocusText    = "Chưa có tác vụ Vibe Coding đang chạy";
+  static String  s_agentCurrentAction = "Hỏi AI: 'Tiến độ công việc đến đâu rồi?'";
+  static int     s_agentProgressPct  = 0;
+  static String  s_agentTaskTitles[MAX_AGENT_VIBE_TASKS];
+  static uint8_t s_agentTaskStates[MAX_AGENT_VIBE_TASKS] = {0}; // 0=pending, 1=in_progress, 2=done, 3=failed
+  static int     s_agentTaskCount    = 0;
+  static int     s_agentScrollIdx    = 0;
+  static uint32_t s_agentUpdateVer   = 0;
+  static VnPsramCanvas16* s_agentCanvas = nullptr;
+
+  static void drawAgentVibeCodingScreen(bool fullRedraw = true) {
+    if (!tft) return;
+    int W = tft->width();
+    int H = tft->height();
+
+    if (fullRedraw) {
+      tft->fillRect(0, 22, W, H - 44, C_DARK_BG);
+      drawSymbianChrome("VIBE CODING AGENT", "[Lên/Xuống]", "[OK:LàmMới]", "[EXIT:QuayLại]");
+    }
+
+    const int cx = 6, cy = 25, cw = W - 12, ch = H - 52;
+    if (!s_agentCanvas) {
+      s_agentCanvas = new VnPsramCanvas16(cw, ch);
+    }
+
+    if (s_agentCanvas && s_agentCanvas->getBuffer()) {
+      s_agentCanvas->fillScreen(C_DARK_BG);
+      s_agentCanvas->setTextSize(1);
+
+      // 1. Card Tổng quan Dự án & Thanh Tiến độ (y = 0..50)
+      bool isRunning = (s_agentStatusStr.indexOf("CHẠY") >= 0 || s_agentStatusStr.indexOf("CODE") >= 0 ||
+                        s_agentStatusStr.indexOf("RUN") >= 0 || s_agentStatusStr.indexOf("ĐANG") >= 0);
+      bool isDone    = (s_agentProgressPct >= 100 || s_agentStatusStr.indexOf("XONG") >= 0 ||
+                        s_agentStatusStr.indexOf("HOÀN") >= 0 || s_agentStatusStr.indexOf("DONE") >= 0);
+      uint16_t hdrBrd = isRunning ? C_NEON_GREEN : (isDone ? C_NEON_CYAN : C_NEON_AMBER);
+
+      s_agentCanvas->fillRoundRect(0, 0, cw, 50, 6, C_CARD_BG);
+      s_agentCanvas->drawRoundRect(0, 0, cw, 50, 6, hdrBrd);
+
+      String projHdr = s_agentIdeName + " // " + s_agentProjectName;
+      if (vnStrLen(projHdr) > 25) projHdr = vnSubstr(projHdr, 0, 25);
+      s_agentCanvas->setTextColor(C_YELLOW);
+      s_agentCanvas->setCursor(8, 7);
+      s_agentCanvas->print(projHdr);
+
+      String stBadge = "[" + s_agentStatusStr + "]";
+      if (vnStrLen(stBadge) > 12) stBadge = vnSubstr(stBadge, 0, 12);
+      s_agentCanvas->setTextColor(hdrBrd);
+      s_agentCanvas->setCursor(cw - vnStrLen(stBadge) * 6 - 8, 7);
+      s_agentCanvas->print(stBadge);
+
+      // Thanh Progress %
+      int doneCnt = 0;
+      for (int i = 0; i < s_agentTaskCount; i++) {
+        if (s_agentTaskStates[i] == 2) doneCnt++;
+      }
+      int pct = constrain(s_agentProgressPct, 0, 100);
+      s_agentCanvas->setTextColor(C_WHITE);
+      s_agentCanvas->setCursor(8, 21);
+      if (s_agentTaskCount > 0) {
+        s_agentCanvas->printf("TIẾN ĐỘ: %3d%% (%d/%d task)", pct, doneCnt, s_agentTaskCount);
+      } else {
+        s_agentCanvas->printf("TIẾN ĐỘ: %3d%%", pct);
+      }
+
+      int barX = 8, barY = 35, barW = cw - 16, barH = 9;
+      s_agentCanvas->fillRoundRect(barX, barY, barW, barH, 3, 0x0841);
+      s_agentCanvas->drawRoundRect(barX, barY, barW, barH, 3, 0x2124);
+      int fillW = (barW - 2) * pct / 100;
+      if (fillW > 0) {
+        s_agentCanvas->fillRoundRect(barX + 1, barY + 1, fillW, barH - 2, 2, hdrBrd);
+      }
+
+      // 2. Card Hoạt động / Focus Hiện tại của Agent (y = 54..102)
+      s_agentCanvas->fillRoundRect(0, 54, cw, 48, 6, 0x1128);
+      s_agentCanvas->drawRoundRect(0, 54, cw, 48, 6, C_NEON_CYAN);
+      s_agentCanvas->setTextColor(C_NEON_CYAN);
+      s_agentCanvas->setCursor(8, 60);
+      s_agentCanvas->print("HOẠT ĐỘNG AGENT HIỆN TẠI:");
+
+      String actText = s_agentFocusText.length() > 0 ? s_agentFocusText : s_agentCurrentAction;
+      String actLines[2];
+      int nAct = wrapTextWordBoundary(actText, 34, actLines, 2);
+      s_agentCanvas->setTextColor(C_YELLOW);
+      s_agentCanvas->setCursor(8, 74);
+      s_agentCanvas->print(nAct > 0 ? actLines[0] : actText);
+      if (nAct > 1) {
+        s_agentCanvas->setTextColor(C_WHITE);
+        s_agentCanvas->setCursor(8, 87);
+        s_agentCanvas->print(actLines[1]);
+      }
+
+      // 3. Danh sách Task Vibe Coding (y = 106..266)
+      s_agentCanvas->fillRoundRect(0, 106, cw, ch - 106, 6, C_CARD_BG);
+      s_agentCanvas->drawRoundRect(0, 106, cw, ch - 106, 6, C_CARD_BORDER);
+
+      if (s_agentTaskCount <= 0) {
+        s_agentCanvas->setTextColor(C_SLATE);
+        s_agentCanvas->setCursor(16, 134);
+        s_agentCanvas->print("Chưa có danh sách task từ IDE.");
+        s_agentCanvas->setCursor(16, 152);
+        String subAct = s_agentCurrentAction;
+        if (vnStrLen(subAct) > 32) subAct = vnSubstr(subAct, 0, 32);
+        s_agentCanvas->setTextColor(C_NEON_GREEN);
+        s_agentCanvas->print(subAct);
+      } else {
+        int maxVis = 5;
+        int startIdx = constrain(s_agentScrollIdx, 0, max(0, s_agentTaskCount - maxVis));
+        for (int r = 0; r < maxVis && (startIdx + r) < s_agentTaskCount; r++) {
+          int idx = startIdx + r;
+          int ry = 112 + r * 30;
+          uint8_t st = s_agentTaskStates[idx];
+          bool isCur = (st == 1);
+          uint16_t rowBg  = isCur ? 0x1949 : 0x0841;
+          uint16_t rowBrd = isCur ? C_YELLOW : ((st == 2) ? C_NEON_GREEN : ((st == 3) ? C_NEON_PINK : 0x2124));
+          uint16_t txtCol = isCur ? C_YELLOW : ((st == 2) ? C_NEON_GREEN : ((st == 3) ? C_NEON_PINK : C_WHITE));
+          const char* badge = (st == 2) ? "[✓]" : ((st == 1) ? "[►]" : ((st == 3) ? "[!]" : "[ ]"));
+
+          s_agentCanvas->fillRoundRect(5, ry, cw - 10, 26, 4, rowBg);
+          s_agentCanvas->drawRoundRect(5, ry, cw - 10, 26, 4, rowBrd);
+
+          s_agentCanvas->setTextColor(rowBrd);
+          s_agentCanvas->setCursor(10, ry + 9);
+          s_agentCanvas->print(badge);
+
+          String tTitle = s_agentTaskTitles[idx];
+          if (vnStrLen(tTitle) > 29) tTitle = vnSubstr(tTitle, 0, 29);
+          s_agentCanvas->setTextColor(txtCol);
+          s_agentCanvas->setCursor(32, ry + 9);
+          s_agentCanvas->print(tTitle);
+        }
+      }
+
+      DisplayDriver::fastBlockTransfer(cx, cy, s_agentCanvas->getBuffer(), cw, ch);
+    }
+  }
+
   void refreshActiveScreen() {
     if (!tft) return;
     if (isScreenSleeping) {
@@ -7395,6 +7514,7 @@ namespace TestDisplay {
     else if (currentMode == 17) drawStreamAppScreen(true);
     else if (currentMode == 18) drawWifiConnectionScreen(true);
     else if (currentMode == 19) drawTrendAppScreen(true);
+    else if (currentMode == 20) drawAgentVibeCodingScreen(true);
     if (s40PushAlertActive) {
       drawPushAlertModal(true);
     }
@@ -7470,6 +7590,200 @@ namespace TestDisplay {
     }
     onEnterMode(currentMode);
     LOG_I("UI", "Chuyen che do man hinh: %u -> %u (%s)", oldMode, targetMode, getScreenModeName().c_str());
+    refreshActiveScreen();
+  }
+
+  // ============================================================================
+  // NGĂN XẾP LỊCH SỬ ĐIỀU HƯỚNG THÔNG MINH (SMARTPHONE NAVIGATION BACK STACK)
+  // Nhớ chính xác màn hình cha, màn hình con, vị trí con trỏ & thư mục đang đứng
+  // ============================================================================
+  struct NavHistoryEntry {
+    uint8_t mode;
+    uint8_t subState;
+    int16_t cursor;
+    String  dirPath;
+  };
+  static const int MAX_NAV_STACK_DEPTH = 16;
+  static NavHistoryEntry s_navStack[MAX_NAV_STACK_DEPTH];
+  static int s_navStackTop = 0;
+
+  static NavHistoryEntry captureCurrentNavEntry() {
+    NavHistoryEntry e;
+    e.mode     = currentMode;
+    e.subState = 0;
+    e.cursor   = 0;
+    e.dirPath  = "";
+
+    if (currentMode == 3) {
+      e.subState = s40DiagSubPage;
+    } else if (currentMode == 4) {
+      e.subState = (uint8_t)s40MenuScrollRow;
+      e.cursor   = (int16_t)s40MenuCursor;
+    } else if (currentMode == 5) {
+      e.cursor   = (int16_t)s40WallpaperCursor;
+    } else if (currentMode == 6) {
+      e.cursor   = (int16_t)s40SettingsCursor;
+    } else if (currentMode == 7) {
+      e.cursor   = (int16_t)s40GalleryIndex;
+    } else if (currentMode == 8) {
+      e.subState = (uint8_t)s40AboutPage;
+      e.cursor   = (int16_t)s40AboutMenuCursor;
+    } else if (currentMode == 10) {
+      // Nếu đang ở popup (2) của trình quản lý bộ nhớ thì nhớ trạng thái danh sách tệp (1)
+      e.subState = (uint8_t)((s40MemSubState == 2) ? 1 : s40MemSubState);
+      e.cursor   = (int16_t)s40MemFileCursor;
+      e.dirPath  = s40MemCurrentDir;
+    } else if (currentMode == 12) {
+      e.subState = (uint8_t)((s40MediaSubState == 1 || s40MediaSubState == 3) ? 0 : s40MediaSubState);
+      e.cursor   = (int16_t)((s40MediaSubState == 2) ? s40MediaListCursor : s40MediaTrackIdx);
+    } else if (currentMode == 13) {
+      e.subState = s40ClockTab;
+      e.cursor   = (int16_t)SpaceOS_ClockSuite::getAlarmCursor();
+    } else if (currentMode == 15) {
+      e.subState = s40GameActiveId;
+      e.cursor   = (int16_t)SpaceOS_GameCenter::getMenuCursor();
+    } else if (currentMode == 16) {
+      e.subState = s40QrModeTab;
+    } else if (currentMode == 18) {
+      e.subState = (uint8_t)s40WifiConnScroll;
+      e.cursor   = (int16_t)s40WifiConnCursor;
+    } else if (currentMode == 19) {
+      e.subState = (uint8_t)s40TrendRangeIdx;
+      e.cursor   = (int16_t)s40TrendMetricIdx;
+    }
+    return e;
+  }
+
+  static void pushCurrentNavState() {
+    NavHistoryEntry cur = captureCurrentNavEntry();
+    if (s_navStackTop > 0) {
+      NavHistoryEntry& top = s_navStack[s_navStackTop - 1];
+      if (top.mode == cur.mode && top.subState == cur.subState && top.dirPath == cur.dirPath) {
+        top.cursor = cur.cursor;
+        return;
+      }
+    }
+    if (s_navStackTop >= MAX_NAV_STACK_DEPTH) {
+      for (int i = 1; i < MAX_NAV_STACK_DEPTH; i++) {
+        s_navStack[i - 1] = s_navStack[i];
+      }
+      s_navStackTop = MAX_NAV_STACK_DEPTH - 1;
+    }
+    s_navStack[s_navStackTop++] = cur;
+  }
+
+  static void navigateToMode(uint8_t targetMode, int initSubState) {
+    if (targetMode == 0) {
+      s_navStackTop = 0; // Về màn hình chờ (HOME) thì xóa sạch ngăn xếp lịch sử
+    } else if (targetMode != currentMode) {
+      pushCurrentNavState();
+    }
+
+    if (currentMode == 3 && targetMode != 3) {
+      if (s_diagAudioState == DIAG_AUDIO_RECORDING) stopAndSaveDiagAudioRecording();
+      if (s_diagAudioState == DIAG_AUDIO_PLAYING) TestAudio::stopVoicePlaybackAsync();
+      s_diagAudioState = DIAG_AUDIO_IDLE;
+    } else if ((currentMode == 1 || currentMode == 11) && targetMode != 1 && targetMode != 11) {
+      if (s40AiState == AI_STATE_LISTENING) TestAudio::stopVoiceRecording();
+      s40AiState = AI_STATE_IDLE;
+    }
+
+    currentMode = targetMode;
+    if (targetMode == 3 && initSubState >= 0) {
+      s40DiagSubPage = (uint8_t)initSubState;
+    } else if (targetMode == 8) {
+      s40AboutMenuOpen = false;
+      s40OtaCheckState = 0;
+    } else if (targetMode == 10 && initSubState >= 0) {
+      s40MemSubState = initSubState;
+    } else if (targetMode == 12) {
+      if (initSubState >= 0) s40MediaSubState = initSubState;
+      refreshMediaPlaylist();
+    } else if (targetMode == 15 && initSubState >= 0) {
+      s40GameActiveId = (uint8_t)initSubState;
+    } else if (targetMode == 18) {
+      s40WifiConnCursor = 0;
+      s40WifiConnScroll = 0;
+      s_savedWifiListCache = WifiManager::getSavedWifiWithStatus();
+      for (int i = 0; i < (int)s_savedWifiListCache.size(); i++) {
+        if (s_savedWifiListCache[i].connected) {
+          s40WifiConnCursor = i;
+          break;
+        }
+      }
+    }
+    refreshActiveScreen();
+  }
+
+  static void navigateBackFromAppRoot() {
+    if (currentMode == 12) {
+      s40MediaPlaying = false;
+      stopMediaAudioPlayback();
+    } else if (currentMode == 3) {
+      if (s_diagAudioState == DIAG_AUDIO_RECORDING) stopAndSaveDiagAudioRecording();
+      if (s_diagAudioState == DIAG_AUDIO_PLAYING) TestAudio::stopVoicePlaybackAsync();
+      s_diagAudioState = DIAG_AUDIO_IDLE;
+    } else if (currentMode == 1 || currentMode == 11) {
+      if (s40AiState == AI_STATE_LISTENING) TestAudio::stopVoiceRecording();
+      s40AiState = AI_STATE_IDLE;
+    } else if (currentMode == 15) {
+      s40GameActiveId = 0;
+    }
+
+    while (s_navStackTop > 0) {
+      NavHistoryEntry prev = s_navStack[--s_navStackTop];
+      if (prev.mode == currentMode) {
+        continue;
+      }
+      currentMode = prev.mode;
+      if (prev.mode == 3) {
+        s40DiagSubPage = prev.subState;
+      } else if (prev.mode == 4) {
+        s40MenuScrollRow = prev.subState;
+        s40MenuCursor    = prev.cursor;
+      } else if (prev.mode == 5) {
+        s40WallpaperCursor = prev.cursor;
+      } else if (prev.mode == 6) {
+        s40SettingsCursor = prev.cursor;
+      } else if (prev.mode == 7) {
+        s40GalleryIndex = prev.cursor;
+      } else if (prev.mode == 8) {
+        s40AboutPage     = prev.subState;
+        s40AboutMenuOpen = false;
+        s40OtaCheckState = 0;
+      } else if (prev.mode == 10) {
+        s40MemSubState   = prev.subState;
+        s40MemFileCursor = prev.cursor;
+        if (prev.dirPath.length() > 0) s40MemCurrentDir = prev.dirPath;
+      } else if (prev.mode == 12) {
+        s40MediaSubState = prev.subState;
+        if (prev.subState == 2) s40MediaListCursor = prev.cursor;
+      } else if (prev.mode == 13) {
+        s40ClockTab = prev.subState;
+        SpaceOS_ClockSuite::setAlarmCursor(prev.cursor);
+      } else if (prev.mode == 15) {
+        s40GameActiveId = prev.subState;
+        SpaceOS_GameCenter::setMenuCursor(prev.cursor);
+      } else if (prev.mode == 16) {
+        s40QrModeTab = prev.subState;
+      } else if (prev.mode == 18) {
+        s40WifiConnScroll = prev.subState;
+        s40WifiConnCursor = prev.cursor;
+        s_savedWifiListCache = WifiManager::getSavedWifiWithStatus();
+      } else if (prev.mode == 19) {
+        s40TrendRangeIdx  = prev.subState;
+        s40TrendMetricIdx = prev.cursor;
+      }
+      refreshActiveScreen();
+      return;
+    }
+
+    // Fallback nếu ngăn xếp rỗng: Từ ứng dụng con lùi về Menu S40 (4), từ Menu S40 lùi về Màn hình chờ (0)
+    if (currentMode != 4 && currentMode != 0) {
+      currentMode = 4;
+    } else {
+      currentMode = 0;
+    }
     refreshActiveScreen();
   }
 
@@ -7812,7 +8126,7 @@ namespace TestDisplay {
     // Nếu đang ở App Đa phương tiện / Trình phát nhạc (Mode 12) và bấm phím MENU (keyIndex == 5)
     if (currentMode == 12 && keyIndex == 5) {
       if (s40MediaSubState == 2) {
-        // Đang ở Danh sách bài hát SD -> Mở Popup Thao tác với Bài hát đang chọn (Xem thông tin / Xóa / Phát)
+        // Đang ở Danh sách bài hát -> Mở Popup Thao tác với Bài hát đang chọn (Xem thông tin / Xóa / Phát)
         s40MediaPopupCursor = 0;
         s40MediaSubState = 3;
       } else if (s40MediaSubState == 3) {
@@ -7821,8 +8135,11 @@ namespace TestDisplay {
         // Đang ở bảng Chi tiết bài hát -> Bấm MENU để XÓA bài hát khỏi Thẻ nhớ SD!
         deleteSelectedMediaTrack();
         s40MediaSubState = 2;
+      } else if (s40MediaSubState == 1) {
+        s40MediaSubState = s_mediaPrevSubState;
       } else {
-        s40MediaSubState = (s40MediaSubState == 1) ? 0 : 1;
+        s_mediaPrevSubState = (s40MediaSubState == 5) ? 5 : 0;
+        s40MediaSubState = 1;
         s40MediaPopupCursor = 0;
       }
       drawMediaPlayerAppScreen(true);
@@ -7856,21 +8173,18 @@ namespace TestDisplay {
 
     // Phím MENU (keyIndex == 5): Từ các màn hình khác mở ngay Giao diện Symbian S40 Menu 4x3
     if (keyIndex == 5) {
-      currentMode = 4;
-      refreshActiveScreen();
+      navigateToMode(4);
       return;
     }
 
     // Điều hướng tùy theo màn hình hiện tại
     if (currentMode == 0) {
       if (keyIndex == 0) {
-        currentMode = 4;
-        refreshActiveScreen();
+        navigateToMode(4);
       } else if (keyIndex == 3) { // LEFT từ Standby -> vào Sóng âm (Mode 3)
-        s40DiagSubPage = 0;
-        currentMode = 3;
-        refreshActiveScreen();
+        navigateToMode(3, 0);
       } else if (keyIndex == 4) { // RIGHT từ Standby -> XiaoZhi AI
+        pushCurrentNavState();
         enterXiaoZhiAssistantMode(false);
       } else if (keyIndex == 6) {
         // Đang ở Màn hình chờ (Mode 0) bấm EXIT -> Khóa màn hình nhanh vào Always On Display (AOD) hoặc Sleep!
@@ -7919,19 +8233,30 @@ namespace TestDisplay {
         if (s40DiagSubPage == 0) {
           handleDiagAudioTestSpeaker();
         }
-      } else if (keyIndex == 6) { // EXIT: Về Menu S40
-        if (s_diagAudioState == DIAG_AUDIO_RECORDING) stopAndSaveDiagAudioRecording();
-        if (s_diagAudioState == DIAG_AUDIO_PLAYING) TestAudio::stopVoicePlaybackAsync();
-        s_diagAudioState = DIAG_AUDIO_IDLE;
-        currentMode = 4;
-        refreshActiveScreen();
+      } else if (keyIndex == 6) { // EXIT: Lùi trang con hoặc lùi về màn hình trước đó
+        if (s_diagAudioState == DIAG_AUDIO_RECORDING) {
+          stopAndSaveDiagAudioRecording();
+          return;
+        }
+        if (s_diagAudioState == DIAG_AUDIO_PLAYING) {
+          TestAudio::stopVoicePlaybackAsync();
+          s_diagAudioState = DIAG_AUDIO_IDLE;
+          refreshActiveScreen();
+          return;
+        }
+        if (s40DiagSubPage == 1) {
+          s40DiagSubPage = 0;
+          refreshActiveScreen();
+          return;
+        }
+        navigateBackFromAppRoot();
       }
     } else if (currentMode == 2) {
       if (keyIndex == 3) { // LEFT: từ PC HUD sang XiaoZhi AI (Mode 1)
+        pushCurrentNavState();
         enterXiaoZhiAssistantMode(false);
       } else if (keyIndex == 4) { // RIGHT: từ PC HUD sang Chẩn đoán (Mode 3)
-        currentMode = 3;
-        refreshActiveScreen();
+        navigateToMode(3, 0);
       } else if (keyIndex == 1) {
         cycleHudStyle(1);
       } else if (keyIndex == 2) {
@@ -7939,8 +8264,7 @@ namespace TestDisplay {
       } else if (keyIndex == 0) {
         drawPcHudScreen(true);
       } else if (keyIndex == 6) {
-        currentMode = 0;
-        refreshActiveScreen();
+        navigateBackFromAppRoot();
       }
     } else if (currentMode == 4) {
       // ĐANG Ở MENU CHÍNH SYMBIAN S40 (Khung nhìn 4x3 có cuộn dọc cho 14 Biểu tượng: 0..13)
@@ -7964,46 +8288,32 @@ namespace TestDisplay {
           s40MenuCursor = s40MenuCursor % 4;
         }
         drawSymbianMenuScreen(false);
-      } else if (keyIndex == 0) { // OK -> Mở ứng dụng tương ứng trong 16 biểu tượng
-        if (s40MenuCursor == 0)      currentMode = 5;  // 1. Hình nền
-        else if (s40MenuCursor == 1) currentMode = 6;  // 2. Cài đặt
-        else if (s40MenuCursor == 2) currentMode = 2;  // 3. Máy tính (PC)
-        else if (s40MenuCursor == 3) currentMode = 7;  // 4. Thư viện ảnh
-        else if (s40MenuCursor == 4) { s40MemSubState = 0; currentMode = 10; } // 5. Bộ nhớ SD
-        else if (s40MenuCursor == 5) { enterXiaoZhiAssistantMode(false); } // 6. Trợ lý AI (Tự động kiểm tra liên kết / OTP)
-        else if (s40MenuCursor == 6) { s40MediaSubState = 0; refreshMediaPlaylist(); currentMode = 12; } // 7. Âm nhạc
-        else if (s40MenuCursor == 7) { currentMode = 13; } // 8. Đồng hồ
-        else if (s40MenuCursor == 8) { currentMode = 14; } // 9. Lịch vạn niên
-        else if (s40MenuCursor == 9) currentMode = 8;  // 10. Thiết bị
-        else if (s40MenuCursor == 10) { s40DiagSubPage = 0; currentMode = 3; } // 11. Sóng âm & Thẻ nhớ
-        else if (s40MenuCursor == 11) { s40GameActiveId = 0; currentMode = 15; } // 12. Trò chơi (3 Game)
-        else if (s40MenuCursor == 12) { currentMode = 16; } // 13. Mã QR Cài Đặt Wi-Fi
-        else if (s40MenuCursor == 13) {
-          s40WifiConnCursor = 0;
-          s40WifiConnScroll = 0;
-          s_savedWifiListCache = WifiManager::getSavedWifiWithStatus();
-          for (int i = 0; i < (int)s_savedWifiListCache.size(); i++) {
-            if (s_savedWifiListCache[i].connected) {
-              s40WifiConnCursor = i;
-              break;
-            }
-          }
-          currentMode = 18;
-        } // 14. Quản Lý Kết Nối Wi-Fi
-        else if (s40MenuCursor == 14) {
-          currentMode = 19;
-        } // 15. Biểu đồ Hệ Thống Telemetry 1MB PSRAM
-        refreshActiveScreen();
+      } else if (keyIndex == 0) { // OK -> Mở ứng dụng tương ứng trong 16 biểu tượng (Tự động lưu vị trí Menu vào Back Stack!)
+        if (s40MenuCursor == 0)      navigateToMode(5);       // 1. Hình nền
+        else if (s40MenuCursor == 1) navigateToMode(6);       // 2. Cài đặt
+        else if (s40MenuCursor == 2) navigateToMode(2);       // 3. Máy tính (PC)
+        else if (s40MenuCursor == 3) navigateToMode(7);       // 4. Thư viện ảnh
+        else if (s40MenuCursor == 4) navigateToMode(10, 0);   // 5. Bộ nhớ SD
+        else if (s40MenuCursor == 5) { pushCurrentNavState(); enterXiaoZhiAssistantMode(false); refreshActiveScreen(); } // 6. Trợ lý AI
+        else if (s40MenuCursor == 6) navigateToMode(12, 0);   // 7. Âm nhạc
+        else if (s40MenuCursor == 7) navigateToMode(13);      // 8. Đồng hồ
+        else if (s40MenuCursor == 8) navigateToMode(14);      // 9. Lịch vạn niên
+        else if (s40MenuCursor == 9) navigateToMode(8);       // 10. Thiết bị
+        else if (s40MenuCursor == 10) navigateToMode(3, 0);   // 11. Sóng âm & Thẻ nhớ
+        else if (s40MenuCursor == 11) navigateToMode(15, 0);  // 12. Trò chơi (3 Game)
+        else if (s40MenuCursor == 12) navigateToMode(16);     // 13. Mã QR Cài Đặt Wi-Fi
+        else if (s40MenuCursor == 13) navigateToMode(18);     // 14. Quản Lý Kết Nối Wi-Fi
+        else if (s40MenuCursor == 14) navigateToMode(19);     // 15. Biểu đồ Hệ Thống Telemetry 1MB PSRAM
       } else if (keyIndex == 5) { // MENU -> Nếu đang ở icon Trợ lý AI: Buộc lấy mã OTP mới!
         if (s40MenuCursor == 5) {
           TestAudio::playKeyBeep();
           showSymbianToast("DANG LAY MA OTP MOI...");
+          pushCurrentNavState();
           enterXiaoZhiAssistantMode(true);
           refreshActiveScreen();
         }
       } else if (keyIndex == 6) { // EXIT -> Về Màn Hình Chờ (Mode 0)
-        currentMode = 0;
-        refreshActiveScreen();
+        navigateToMode(0);
       }
     } else if (currentMode == 5) {
       if (keyIndex == 1) {
@@ -8017,8 +8327,7 @@ namespace TestDisplay {
       } else if (keyIndex == 4 || keyIndex == 0) {
         adjustWallpaperAppSetting(s40WallpaperCursor, 1);
       } else if (keyIndex == 6) {
-        currentMode = 4;
-        refreshActiveScreen();
+        navigateBackFromAppRoot();
       }
     } else if (currentMode == 6) {
       ensureSettingsBridge();
@@ -8043,8 +8352,7 @@ namespace TestDisplay {
           drawGalleryAppScreen(false);
         }
       } else if (keyIndex == 6) {
-        currentMode = 4;
-        refreshActiveScreen();
+        navigateBackFromAppRoot();
       }
     } else if (currentMode == 8) {
       if (s40OtaCheckState != 0) {
@@ -8152,8 +8460,7 @@ namespace TestDisplay {
             drawAboutAppScreen(true);
           }
         } else if (keyIndex == 6) { // EXIT
-          currentMode = 4;
-          refreshActiveScreen();
+          navigateBackFromAppRoot();
         }
       }
     } else if (currentMode == 16) {
@@ -8161,8 +8468,7 @@ namespace TestDisplay {
         s40QrModeTab = (s40QrModeTab + 1) % 2;
         drawQrCodeWifiScreen(false);
       } else if (keyIndex == 6) {
-        currentMode = 4;
-        refreshActiveScreen();
+        navigateBackFromAppRoot();
       }
     } else if (currentMode == 18) {
       int total = (int)s_savedWifiListCache.size();
@@ -8195,9 +8501,8 @@ namespace TestDisplay {
         s_savedWifiListCache = WifiManager::getSavedWifiWithStatus();
         showSymbianToast("ĐÃ CẬP NHẬT SÓNG MẠNG!");
         drawWifiConnectionScreen(true);
-      } else if (keyIndex == 6) { // EXIT / THOÁT -> Về Menu S40
-        currentMode = 4;
-        refreshActiveScreen();
+      } else if (keyIndex == 6) { // EXIT / THOÁT -> Quay lại màn hình trước đó
+        navigateBackFromAppRoot();
       }
     } else if (currentMode == 19) {
       if (keyIndex == 1) { // LÊN: đổi chỉ số trước
@@ -8215,9 +8520,8 @@ namespace TestDisplay {
       } else if (keyIndex == 0) { // OK: xoay vòng chỉ số
         s40TrendMetricIdx = (s40TrendMetricIdx + 1) % 4;
         drawTrendAppScreen(true);
-      } else if (keyIndex == 6) { // EXIT: Về Menu S40
-        currentMode = 4;
-        refreshActiveScreen();
+      } else if (keyIndex == 6) { // EXIT: Quay lại màn hình trước đó
+        navigateBackFromAppRoot();
       }
     } else if (currentMode == 9) {
       if (keyIndex == 0) {
@@ -8225,12 +8529,9 @@ namespace TestDisplay {
         TestSDCard::runFullElectricalAndSpiProbe();
         drawSdCardTestScreen(true);
       } else if (keyIndex == 4) {
-        s40MemSubState = 0;
-        currentMode = 10;
-        refreshActiveScreen();
+        navigateToMode(10, 0);
       } else if (keyIndex == 6) {
-        currentMode = 4;
-        refreshActiveScreen();
+        navigateBackFromAppRoot();
       }
     } else if (currentMode == 10) {
       if (s40MemSubState == 0) {
@@ -8247,8 +8548,7 @@ namespace TestDisplay {
           TestAudio::playOkChime();
           drawMemoryManagerAppScreen(true);
         } else if (keyIndex == 6) {
-          currentMode = 4;
-          refreshActiveScreen();
+          navigateBackFromAppRoot();
         }
       } else if (s40MemSubState == 1) {
         if (keyIndex == 1 || keyIndex == 3) {
@@ -8266,9 +8566,10 @@ namespace TestDisplay {
             int idx = ((s40MemFileCursor % cnt) + cnt) % cnt;
             if (names[idx] == "..") {
               s40MemCurrentDir = "/";
-              s40MemFileCursor = 0;
+              s40MemFileCursor = s_memParentDirCursor;
               drawMemoryManagerAppScreen();
             } else if (dirs[idx]) {
+              s_memParentDirCursor = idx;
               s40MemCurrentDir = names[idx];
               int subCnt = countFilesInSdDir(s40MemCurrentDir);
               s40MemFileCursor = (subCnt > 0) ? 1 : 0;
@@ -8278,7 +8579,8 @@ namespace TestDisplay {
               String low = selPath;
               low.toLowerCase();
               if (low.endsWith(".mp3") || low.endsWith(".wav") || low.endsWith(".flac") || low.endsWith(".ogg")) {
-                // Tệp âm thanh: Dừng dứt điểm tác vụ cũ, xả sạch DMA/I2S và nhường nhịp đóng file SD
+                // Tệp âm thanh: Lưu trạng thái thư mục hiện tại vào Back Stack trước khi mở Trình phát nhạc!
+                pushCurrentNavState();
                 WebStreamManager::stopAll();
                 stopMediaAudioPlayback();
                 TestAudio::resetStreamPcm();
@@ -8330,7 +8632,7 @@ namespace TestDisplay {
         } else if (keyIndex == 6) {
           if (s40MemCurrentDir != "/") {
             s40MemCurrentDir = "/";
-            s40MemFileCursor = 0;
+            s40MemFileCursor = s_memParentDirCursor;
             drawMemoryManagerAppScreen();
           } else {
             s40MemSubState = 0;
@@ -8356,8 +8658,11 @@ namespace TestDisplay {
             low.toLowerCase();
             if (low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".bmp") || low.endsWith(".rgb565")) {
               // Bấm OK từ Preview ảnh -> Mở Xem Toàn Màn Hình Tràn Viền 240x320!
+              s_memReturnSubState = 3;
               s40MemSubState = 5;
             } else if (low.endsWith(".mp3") || low.endsWith(".wav") || low.endsWith(".flac") || low.endsWith(".ogg")) {
+              s40MemSubState = 1;
+              pushCurrentNavState();
               WebStreamManager::stopAll();
               stopMediaAudioPlayback();
               TestAudio::resetStreamPcm();
@@ -8428,6 +8733,7 @@ namespace TestDisplay {
 
             if (isImg) {
               if (s40MemPopupCursor == 0) {
+                s_memReturnSubState = 1;
                 s40MemSubState = 5; // Xem toàn màn hình
               } else if (s40MemPopupCursor == 1) {
                 String targetBg = selPath.startsWith("[FS]") ? selPath.substring(4) : ("sd:" + selPath);
@@ -8447,7 +8753,9 @@ namespace TestDisplay {
               }
             } else if (isAudio) {
               if (s40MemPopupCursor == 0) {
-                // Phát bài hát ngay
+                // Phát bài hát ngay (nhớ trạng thái danh sách tệp vào Back Stack)
+                s40MemSubState = 1;
+                pushCurrentNavState();
                 WebStreamManager::stopAll();
                 stopMediaAudioPlayback();
                 TestAudio::resetStreamPcm();
@@ -8500,8 +8808,9 @@ namespace TestDisplay {
               if (s40MemPopupCursor == 0) {
                 if (selPath == "..") {
                   s40MemCurrentDir = "/";
-                  s40MemFileCursor = 0;
+                  s40MemFileCursor = s_memParentDirCursor;
                 } else {
+                  s_memParentDirCursor = idx;
                   s40MemCurrentDir = selPath;
                   s40MemFileCursor = (countFilesInSdDir(s40MemCurrentDir) > 0) ? 1 : 0;
                 }
@@ -8510,7 +8819,7 @@ namespace TestDisplay {
                 s40MemSubState = 4;
               } else if (s40MemPopupCursor == 2) {
                 s40MemCurrentDir = "/";
-                s40MemFileCursor = 0;
+                s40MemFileCursor = s_memParentDirCursor;
                 s40MemSubState = 1;
               } else if (s40MemPopupCursor == 3) {
                 s40MemCurrentDir = "/";
@@ -8558,9 +8867,12 @@ namespace TestDisplay {
             String low = selPath;
             low.toLowerCase();
             if (!isDir && (low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".bmp") || low.endsWith(".rgb565"))) {
+              s_memReturnSubState = 4;
               s40MemSubState = 5; // Mở ảnh toàn màn hình
               drawMemoryManagerAppScreen();
             } else if (!isDir && (low.endsWith(".mp3") || low.endsWith(".wav") || low.endsWith(".flac") || low.endsWith(".ogg"))) {
+              s40MemSubState = 1;
+              pushCurrentNavState();
               refreshMediaPlaylist();
               String cleanAudio = selPath.startsWith("[FS]") ? selPath.substring(4) : selPath;
               String songBase = cleanAudio;
@@ -8645,8 +8957,8 @@ namespace TestDisplay {
             TestAudio::playOkChime();
             drawMemoryManagerAppScreen();
           }
-        } else if (keyIndex == 6) { // EXIT: Thoát khỏi chế độ tràn viền về danh sách tệp
-          s40MemSubState = 1;
+        } else if (keyIndex == 6) { // EXIT: Thoát khỏi chế độ tràn viền về màn hình trước đó (Danh sách tệp / Chi tiết)
+          s40MemSubState = (s_memReturnSubState >= 1 && s_memReturnSubState <= 4) ? s_memReturnSubState : 1;
           drawMemoryManagerAppScreen();
         }
       }
@@ -8691,9 +9003,8 @@ namespace TestDisplay {
             }
             drawXiaoZhiAssistantScreen(true);
           }
-        } else if (keyIndex == 6) { // EXIT: Thoát về màn hình chờ
-          currentMode = 0;
-          refreshActiveScreen();
+        } else if (keyIndex == 6) { // EXIT: Quay lại màn hình trước đó
+          navigateBackFromAppRoot();
         }
         return;
       }
@@ -8721,31 +9032,27 @@ namespace TestDisplay {
           TestAudio::stopVoiceRecording();
           s40AiState = AI_STATE_IDLE;
         }
-        currentMode = 0;
-        refreshActiveScreen();
+        navigateToMode(0);
       } else if (keyIndex == 4) { // PHẢI (RIGHT): Chuyển sang PC HUD (Mode 2)
         if (s40AiState == AI_STATE_LISTENING) {
           TestAudio::stopVoiceRecording();
           s40AiState = AI_STATE_IDLE;
         }
-        currentMode = 2;
-        refreshActiveScreen();
+        navigateToMode(2);
       } else if (keyIndex == 5) { // MENU: Mở Menu chính S40
         if (s40AiState == AI_STATE_LISTENING) {
           TestAudio::stopVoiceRecording();
           s40AiState = AI_STATE_IDLE;
         }
-        currentMode = 4;
-        refreshActiveScreen();
-      } else if (keyIndex == 6) { // EXIT: Hủy thu âm hoặc quay về Màn hình chờ
+        navigateToMode(4);
+      } else if (keyIndex == 6) { // EXIT: Hủy thu âm hoặc quay về màn hình trước đó
         if (s40AiState == AI_STATE_LISTENING) {
           TestAudio::stopVoiceRecording();
           s40AiState = AI_STATE_IDLE;
           eyeState = 0;
           drawXiaoZhiAssistantScreen(true);
         } else {
-          currentMode = 0;
-          refreshActiveScreen();
+          navigateBackFromAppRoot();
         }
       }
     } else if (currentMode == 12) {
@@ -8788,11 +9095,8 @@ namespace TestDisplay {
             startMediaAudioPlayback();
             drawMediaPlayerAppScreen(false);
           }
-        } else if (keyIndex == 6) { // EXIT: Quay lại Menu 4x3
-          s40MediaPlaying = false;
-          stopMediaAudioPlayback();
-          currentMode = 4;
-          refreshActiveScreen();
+        } else if (keyIndex == 6) { // EXIT: Quay lại màn hình trước đó (Menu 4x3 hoặc Quản lý tệp)
+          navigateBackFromAppRoot();
         }
       } else if (s40MediaSubState == 1) {
         if (keyIndex == 1) { // UP: Lên
@@ -8837,15 +9141,12 @@ namespace TestDisplay {
             s40MediaVisMode = (s40MediaVisMode + 1) % 3;
             drawMediaPlayerAppScreen(false);
           } else if (s40MediaPopupCursor == 5) {
-            // 6. Thoát về Menu Chính
+            // 6. Thoát về màn hình trước đó (Menu Chính / Quản lý tệp)
             s40MediaSubState = 0;
-            s40MediaPlaying = false;
-            stopMediaAudioPlayback();
-            currentMode = 4;
-            refreshActiveScreen();
+            navigateBackFromAppRoot();
           }
-        } else if (keyIndex == 6) { // EXIT: Đóng popup về màn hình chính (Nhạc tiếp tục chạy nền)
-          s40MediaSubState = 0;
+        } else if (keyIndex == 6) { // EXIT: Đóng popup về màn hình phát nhạc trước đó (0 hoặc 5)
+          s40MediaSubState = s_mediaPrevSubState;
           drawMediaPlayerAppScreen(true);
         }
       } else if (s40MediaSubState == 2) {
@@ -8866,7 +9167,7 @@ namespace TestDisplay {
           s40MediaSubState = 0;
           startMediaAudioPlayback();
           drawMediaPlayerAppScreen(true);
-        } else if (keyIndex == 6) { // EXIT: Quay lại phát chính (Nhạc tiếp tục chạy nền)
+        } else if (keyIndex == 6) { // EXIT: Quay lại màn hình chính Trình phát nhạc (Nhạc tiếp tục chạy nền)
           s40MediaSubState = 0;
           drawMediaPlayerAppScreen(true);
         }
@@ -8971,9 +9272,28 @@ namespace TestDisplay {
       } else if (keyIndex == 0) { // OK: Quay về Tháng/Năm hiện tại
         s40CalInitialized = false;
         drawCalendarAppScreen(false);
-      } else if (keyIndex == 6) { // EXIT: Quay về Menu 4x3
-        currentMode = 4;
-        refreshActiveScreen();
+      } else if (keyIndex == 6) { // EXIT: Quay về màn hình trước đó
+        navigateBackFromAppRoot();
+      }
+    } else if (currentMode == 20) {
+      // ======================================================================
+      // ĐIỀU KHIỂN CHẾ ĐỘ 20: GIÁM SÁT VIBE CODING / AGENT IDE
+      // ======================================================================
+      if (keyIndex == 1 || keyIndex == 3) { // UP / LEFT: Cuộn danh sách task lên
+        if (s_agentScrollIdx > 0) {
+          s_agentScrollIdx--;
+          drawAgentVibeCodingScreen(false);
+        }
+      } else if (keyIndex == 2 || keyIndex == 4) { // DOWN / RIGHT: Cuộn danh sách task xuống
+        if (s_agentScrollIdx + 5 < s_agentTaskCount) {
+          s_agentScrollIdx++;
+          drawAgentVibeCodingScreen(false);
+        }
+      } else if (keyIndex == 0) { // OK: Làm mới & hiển thị tóm tắt hoạt động hiện tại
+        drawAgentVibeCodingScreen(false);
+        showSymbianToast(s_agentStatusStr + " (" + String(s_agentProgressPct) + "%)");
+      } else if (keyIndex == 6) { // EXIT: Quay lại màn hình trước đó
+        navigateBackFromAppRoot();
       }
     }
   }
@@ -9706,8 +10026,7 @@ namespace TestDisplay {
             drawXiaoZhiAssistantScreen(true);
             return;
           }
-          currentMode = 4;
-          refreshActiveScreen();
+          navigateBackFromAppRoot();
           return;
         }
 
@@ -9735,8 +10054,7 @@ namespace TestDisplay {
             s40AiState = AI_STATE_IDLE;
             drawXiaoZhiAssistantScreen(true);
           } else {
-            currentMode = 4;
-            refreshActiveScreen();
+            navigateBackFromAppRoot();
           }
           return;
         }
@@ -9960,7 +10278,7 @@ namespace TestDisplay {
       }
 
       // ----------------------------------------------------------------------
-      // 1. THANH ĐIỀU HƯỚNG ĐÁY MÀN HÌNH (CHUẨN 3 PHÍM ANDROID: TÁC VỤ - HOME - BACK)
+      // 1. THANH ĐIỀU HƯỚNG ĐÁY MÀN HÌNH (CHUẨN 3 PHÍM THÔNG MINH: TRÁI - GIỮA - BACK)
       // ----------------------------------------------------------------------
       if (pt.y >= 285) {
         if (currentMode == 11 || currentMode == 1) {
@@ -9975,58 +10293,61 @@ namespace TestDisplay {
             showSymbianToast(String("🔊 ÂM LƯỢNG AI: ") + String(newVol) + "%");
             drawXiaoZhiAssistantStatusStrip();
           } else {
-            // Nút PHẢI: Thoát về Menu S40
-            if (s40AiState == AI_STATE_LISTENING) {
-              TestAudio::stopVoiceRecording();
-            }
-            currentMode = 4;
-            refreshActiveScreen();
+            // Nút PHẢI: Lùi về màn hình trước đó theo Back Stack
+            onKeypadEvent(6);
           }
           return;
         }
 
         if (pt.x < 80) {
-          // --- [NÚT TRÁI: TÁC VỤ / TÙY CHỌN / CHỌN (OPTION / ACTION)] ---
+          // --- [NÚT TRÁI: TÙY CHỌN / MENU / CHỌN (LEFT SOFTKEY)] ---
           if (currentMode == 0) {
-            currentMode = 4; // Mở Menu S40
-            refreshActiveScreen();
-          } else if (currentMode == 4) {
-            onKeypadEvent(0); // Mở icon đang chọn
+            navigateToMode(4); // Mở Menu S40
           } else if (currentMode == 12) {
-            onKeypadEvent(5); // Menu tùy chọn bài hát / hiệu ứng
+            // Trong Popup (subState 1 hoặc 3) nút trái là [OK:Chọn], các màn khác là [MENU:TùyChọn]
+            if (s40MediaSubState == 1 || s40MediaSubState == 3) onKeypadEvent(0);
+            else onKeypadEvent(5);
+          } else if (currentMode == 10) {
+            // Trong Danh sách tệp (1) hoặc Chi tiết tệp (4) nút trái là [MENU:TùyChọn/XóaTệp], còn lại là [OK]
+            if (s40MemSubState == 1 || s40MemSubState == 4) onKeypadEvent(5);
+            else onKeypadEvent(0);
+          } else if (currentMode == 8) {
+            if (s40AboutMenuOpen || s40OtaCheckState != 0) onKeypadEvent(0);
+            else onKeypadEvent(5);
+          } else if (currentMode == 13 || currentMode == 18) {
+            onKeypadEvent(5); // Chuyển Tab đồng hồ / Quét lại Wi-Fi
           } else {
             onKeypadEvent(0); // Phím chức năng trái / Chọn / OK
           }
           return;
         } else if (pt.x >= 80 && pt.x < 160) {
-          // --- [NÚT GIỮA: PHÍM HOME KINH ĐIỂN] ---
-          // Bất kể đang ở màn hình nào: 1 chạm là bay thẳng về Màn hình Chờ chính!
-          if (currentMode != 0) {
-            currentMode = 0;
-            showSymbianToast("🏠 MÀN HÌNH CHỜ (HOME)");
-            refreshActiveScreen();
+          // --- [NÚT GIỮA: OK / PHÁT / CHỌN (CHẠM ĐƠN) HOẶC VỀ HOME (CHẠM GIỮ)] ---
+          if (evt == TouchDriver::TOUCH_LONG_PRESS) {
+            if (currentMode != 0) {
+              navigateToMode(0);
+              showSymbianToast("🏠 MÀN HÌNH CHỜ (HOME)");
+            }
+            return;
+          }
+          if (currentMode == 0) {
+            navigateToMode(4); // Nếu đang ở màn chờ -> Mở Menu S40
+          } else if (currentMode == 10 && s40MemSubState == 0) {
+            onKeypadEvent(5); // Trang tổng quan bộ nhớ: nút giữa là "Dọn RAM"
+          } else if (currentMode == 8 && !s40AboutMenuOpen && s40OtaCheckState == 0) {
+            onKeypadEvent(4); // Thông tin thiết bị: chuyển trang tiếp
           } else {
-            currentMode = 4; // Nếu đang ở màn chờ -> Mở Menu S40
-            refreshActiveScreen();
+            onKeypadEvent(0); // Thực thi [OK:Phát / Chọn / Mở] hiển thị ở nhãn giữa!
           }
           return;
         } else {
-          // --- [NÚT PHẢI: PHÍM QUAY LẠI / THOÁT (BACK / EXIT)] ---
-          if (currentMode > 4) {
-            // Đang ở trong ứng dụng con -> Trở về Menu S40
-            currentMode = 4;
-            refreshActiveScreen();
-          } else if (currentMode == 4) {
-            // Đang ở Menu S40 -> Trở về Màn hình Chờ
-            currentMode = 0;
-            refreshActiveScreen();
-          } else if (currentMode == 0) {
-            // Đang ở Màn hình Chờ: Phím Back không khóa AOD (tránh vô tình chạm nhầm gây tắt màn hình)
+          // --- [NÚT PHẢI: PHÍM BACK THÔNG MINH (QUAY LẠI MÀN HÌNH TRƯỚC ĐÓ)] ---
+          // Luôn đi qua onKeypadEvent(6) để lùi từng cấp màn hình con (VD: Danh sách nhạc -> Trình phát nhạc -> Menu)
+          if (currentMode == 0) {
+            // Đang ở Màn hình Chờ: Phím Back cảm ứng không khóa AOD (tránh chạm nhầm tắt màn hình)
             showSymbianToast("🏠 MÀN HÌNH CHỜ (HOME)");
             return;
-          } else {
-            onKeypadEvent(6); // Thoát / Exit
           }
+          onKeypadEvent(6);
           return;
         }
       }
@@ -10068,21 +10389,18 @@ namespace TestDisplay {
           showSymbianToast("ĐANG LÀM MỚI THỜI TIẾT...");
           return;
         }
-        // Vùng viên pin / thông số trạm (y: 256..284) -> Mở thông tin trạm
+        // Vùng viên pin / thông số trạm (y: 256..284) -> Mở thông tin trạm (nhớ vị trí Standby để Back về!)
         if (pt.y >= 256 && pt.y < 285) {
-          currentMode = 8;
-          refreshActiveScreen();
+          navigateToMode(8);
           return;
         }
-        // Vùng đỉnh màn hình (y < 50): Chạm góc để vào cài đặt
+        // Vùng đỉnh màn hình (y < 50): Chạm góc để vào cài đặt (nhớ vị trí Standby để Back về!)
         if (pt.y < 50) {
-          currentMode = 6; // Cài đặt
-          refreshActiveScreen();
+          navigateToMode(6); // Cài đặt
           return;
         }
         // Chạm vùng khác -> Mở Menu S40
-        currentMode = 4;
-        refreshActiveScreen();
+        navigateToMode(4);
         return;
       }
 
@@ -10136,6 +10454,27 @@ namespace TestDisplay {
           if (pt.y < 140) onKeypadEvent(1);      // Chạm nửa trên: cuộn lời lên
           else if (pt.y > 180) onKeypadEvent(2); // Chạm nửa dưới: cuộn lời xuống
           else onKeypadEvent(0);                 // Chạm giữa: Phát/Dừng & Tự cuộn
+          return;
+        }
+
+        // A3. Nếu đang mở Popup Thao tác trên bài hát trong Danh sách (s40MediaSubState == 3)
+        if (s40MediaSubState == 3) {
+          for (int i = 0; i < 4; i++) {
+            int ry = 72 + i * 44;
+            if (pt.y >= ry && pt.y < ry + 38) {
+              s40MediaPopupCursor = i;
+              onKeypadEvent(0);
+              return;
+            }
+          }
+          return;
+        }
+
+        // A4. Nếu đang mở Chi tiết bài hát (s40MediaSubState == 4)
+        if (s40MediaSubState == 4) {
+          if (pt.x < 80) onKeypadEvent(3);
+          else if (pt.x > 160) onKeypadEvent(4);
+          else onKeypadEvent(0);
           return;
         }
 
@@ -10381,15 +10720,19 @@ namespace TestDisplay {
       // 9. MÀN HÌNH QUẢN LÝ BỘ NHỚ & THẺ NHỚ SD (MODE 10)
       // ----------------------------------------------------------------------
       if (currentMode == 10) {
-        if (s40MemSubState == 1) {
-          // Danh sách tệp tin (7 dòng / trang)
-          if (pt.x >= 230) {
+        if (s40MemSubState == 0) {
+          // Sảnh tổng quan bộ nhớ: chạm vào thẻ trên mở Danh sách tệp, thẻ dưới Dọn RAM hoặc Mở tệp
+          onKeypadEvent(0);
+          return;
+        } else if (s40MemSubState == 1) {
+          // Danh sách tệp tin (7 dòng / trang, ry = 52 + row * 31)
+          if (pt.x >= 228) {
             if (pt.y < 160) onKeypadEvent(1);
             else            onKeypadEvent(2);
             return;
           }
-          if (pt.y >= 30 && pt.y < 285) {
-            int vis = (pt.y - 30) / 35;
+          if (pt.y >= 48 && pt.y < 274) {
+            int vis = (pt.y - 48) / 31;
             int startIdx = 0;
             if (s40MemFileCursor >= 7) startIdx = s40MemFileCursor - 6;
             int targetIdx = startIdx + vis;
@@ -10398,15 +10741,28 @@ namespace TestDisplay {
                 s40MemFileCursor = targetIdx;
                 drawMemoryManagerAppScreen();
               } else {
-                onKeypadEvent(0); // Mở tệp / Xem
+                onKeypadEvent(0); // Mở tệp / Mở thư mục
               }
               return;
             }
           }
-        } else {
-          // Sảnh tổng quan bộ nhớ
-          if (pt.y < 160) onKeypadEvent(1);
-          else            onKeypadEvent(2);
+          return;
+        } else if (s40MemSubState == 2) {
+          // Menu Popup tùy chọn tệp (5 dòng tại ry = 66 + i * 38)
+          for (int i = 0; i < 5; i++) {
+            int ry = 66 + i * 38;
+            if (pt.y >= ry && pt.y < ry + 34) {
+              s40MemPopupCursor = i;
+              onKeypadEvent(0);
+              return;
+            }
+          }
+          return;
+        } else if (s40MemSubState == 3 || s40MemSubState == 4 || s40MemSubState == 5) {
+          if (pt.x < 75)       onKeypadEvent(3); // Tệp trước (Trái)
+          else if (pt.x > 165) onKeypadEvent(4); // Tệp sau (Phải)
+          else                 onKeypadEvent(0); // Mở / Đặt làm hình nền
+          return;
         }
         return;
       }
@@ -10425,8 +10781,44 @@ namespace TestDisplay {
       // 11. MÀN HÌNH THÔNG TIN THIẾT BỊ (MODE 8)
       // ----------------------------------------------------------------------
       if (currentMode == 8) {
+        if (s40OtaCheckState != 0) {
+          onKeypadEvent(0);
+          return;
+        }
+        if (s40AboutMenuOpen) {
+          for (int i = 0; i < 5; i++) {
+            int ry = 78 + i * 34;
+            if (pt.y >= ry && pt.y < ry + 30) {
+              s40AboutMenuCursor = i;
+              onKeypadEvent(0);
+              return;
+            }
+          }
+          return;
+        }
         if (pt.x < 120) onKeypadEvent(3); // Trang trước
         else            onKeypadEvent(4); // Trang sau
+        return;
+      }
+
+      // ----------------------------------------------------------------------
+      // 11B. MÀN HÌNH QUẢN LÝ KẾT NỐI WI-FI (MODE 18)
+      // ----------------------------------------------------------------------
+      if (currentMode == 18) {
+        if (pt.y >= 84 && pt.y < 268) {
+          int visRow = (pt.y - 84) / 45;
+          int targetIdx = s40WifiConnScroll + visRow;
+          int total = (int)s_savedWifiListCache.size();
+          if (visRow >= 0 && visRow < 4 && targetIdx >= 0 && targetIdx < total) {
+            if (s40WifiConnCursor != targetIdx) {
+              s40WifiConnCursor = targetIdx;
+              drawWifiConnectionScreen(false);
+            } else {
+              onKeypadEvent(0); // Kết nối tới mạng đã chạm
+            }
+            return;
+          }
+        }
         return;
       }
 
@@ -10555,6 +10947,9 @@ namespace TestDisplay {
     else if (mode == "telemetry" || mode == "trends" || mode == "trend") {
       newMode = 19;
     }
+    else if (mode == "vibe_coding" || mode == "vibe" || mode == "agent" || mode == "ide") {
+      newMode = 20;
+    }
 
     if (newMode != currentMode) {
       switchModeSafe(newMode);
@@ -10570,6 +10965,8 @@ namespace TestDisplay {
       drawWifiConnectionScreen(true);
     } else if (!isScreenSleeping && currentMode == 19) {
       drawTrendAppScreen(true);
+    } else if (!isScreenSleeping && currentMode == 20) {
+      drawAgentVibeCodingScreen(true);
     }
   }
 
@@ -10678,6 +11075,7 @@ namespace TestDisplay {
     if (currentMode == 17) return "stream";
     if (currentMode == 18) return "wifi_manager";
     if (currentMode == 19) return "telemetry_trends";
+    if (currentMode == 20) return "vibe_coding";
     if (currentMode >= 4) return "symbian";
     return "standby";
   }
@@ -10710,6 +11108,7 @@ namespace TestDisplay {
     if (currentMode == 17) return "Stream Video";
     if (currentMode == 18) return "Kết Nối Wi-Fi";
     if (currentMode == 19) return "Hệ Thống Telemetry";
+    if (currentMode == 20) return "Vibe Coding Agent";
     return "Symbian OS";
   }
 
@@ -12239,6 +12638,60 @@ namespace TestDisplay {
       return s_mediaLyrics[idx].text;
     }
     return "";
+  }
+
+  void setAgentVibeStatus(const String& ideName, const String& projectName, const String& statusStr,
+                          const String& focusText, const String& currentAction, int progressPct,
+                          const String taskTitles[], const uint8_t taskStates[], int taskCount,
+                          bool switchToMode) {
+    if (ideName.length() > 0)      s_agentIdeName      = ideName;
+    if (projectName.length() > 0)  s_agentProjectName  = projectName;
+    if (statusStr.length() > 0)    s_agentStatusStr    = statusStr;
+    if (focusText.length() > 0)    s_agentFocusText    = focusText;
+    if (currentAction.length() > 0) s_agentCurrentAction = currentAction;
+    s_agentProgressPct = constrain(progressPct, 0, 100);
+
+    s_agentTaskCount = constrain(taskCount, 0, MAX_AGENT_VIBE_TASKS);
+    int inProgIdx = -1;
+    for (int i = 0; i < s_agentTaskCount; i++) {
+      s_agentTaskTitles[i] = taskTitles ? taskTitles[i] : "";
+      s_agentTaskStates[i] = taskStates ? taskStates[i] : 0;
+      if (s_agentTaskStates[i] == 1 && inProgIdx < 0) inProgIdx = i;
+    }
+    if (inProgIdx >= 0) {
+      s_agentScrollIdx = max(0, min(inProgIdx - 1, max(0, s_agentTaskCount - 5)));
+    } else if (s_agentScrollIdx >= s_agentTaskCount) {
+      s_agentScrollIdx = 0;
+    }
+    s_agentUpdateVer++;
+
+    if (switchToMode) {
+      lastUserActivityMs = millis();
+      PowerManagementService::notifyUserActivity();
+      if (isScreenSleeping) {
+        isScreenSleeping = false;
+        setBacklightBrightness(screenBrightnessPct);
+      }
+      if (currentMode != 20) {
+        navigateToMode(20);
+        return;
+      }
+    }
+
+    if (currentMode == 20 && !isScreenSleeping) {
+      drawAgentVibeCodingScreen(false);
+    }
+  }
+
+  void getAgentVibeStatus(String& ideName, String& projectName, String& statusStr,
+                          String& focusText, String& currentAction, int& progressPct, int& taskCount) {
+    ideName       = s_agentIdeName;
+    projectName   = s_agentProjectName;
+    statusStr     = s_agentStatusStr;
+    focusText     = s_agentFocusText;
+    currentAction = s_agentCurrentAction;
+    progressPct   = s_agentProgressPct;
+    taskCount     = s_agentTaskCount;
   }
 
 } // namespace TestDisplay

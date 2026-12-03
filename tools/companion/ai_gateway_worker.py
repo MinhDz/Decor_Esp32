@@ -671,6 +671,7 @@ async def ask_gemini_internal(cfg: dict, model_id: str, wav_bytes: bytes, enable
         "Nếu trong audio không có tiếng người nói rõ ràng hoặc im lặng, đặt user_text là \"\".\n"
         "2. Nếu người dùng nói \"thoát\", \"thoát về màn hình chờ\", \"về màn hình chờ\", \"tạm biệt\" hoặc yêu cầu thoát chế độ trợ lý AI: hãy gọi công cụ MCP `self.screen.set_mode` với `{\"mode\": \"standby\"}` trong `tool_calls` và trả lời ngắn gọn (ví dụ: \"Đã thoát về màn hình chờ, hẹn gặp lại bạn nhé!\").\n"
         "3. Nếu người dùng yêu cầu điều khiển Trạm Decor (bật/tắt đèn Edison, đèn COB, cối xay gió, chỉnh âm lượng, chuyển màn hình, mở nhạc, đổi biểu cảm, đổi tên AI, báo cáo tình trạng trạm...) "
+        "HOẶC hỏi tiến độ Vibe Coding / công việc Agent đang làm trong Antigravity IDE hoặc VS Code (ví dụ: \"tiến độ hoàn thành công việc đến đâu rồi?\", \"agent đang làm gì?\") -> gọi `pc.vibe_coding.get_progress`, "
         "HOẶC yêu cầu thao tác trên máy tính PC (hẹn giờ tắt máy, hủy tắt máy, khóa máy, đọc nội dung clipboard, chép vào clipboard, mở ứng dụng/app trên PC, mở YouTube tìm video/nhạc, mở trang web...), "
         "hãy điền danh sách công cụ cần gọi vào mảng \"tool_calls\" theo đúng tên và tham số.\n"
         f"4. Viết câu trả lời xác nhận tự nhiên, thân thiện, ngắn gọn bằng tiếng Việt (xưng là {ai_name}) trong \"reply\".\n\n"
@@ -1536,6 +1537,30 @@ class AiGatewayWorker:
 
             self.thread = threading.Thread(target=run_loop, name="AiGatewayThread", daemon=True)
             self.thread.start()
+
+            def _vibe_live_sync_loop():
+                last_sig = ""
+                while self._is_running:
+                    time.sleep(3.5)
+                    try:
+                        cfg = self.cfg_manager.load_config() or {}
+                        esp_ip = (cfg.get("esp32_ip") or "").strip()
+                        if not esp_ip or esp_ip == "0.0.0.0":
+                            continue
+                        with urllib.request.urlopen(f"http://{esp_ip}/api/agent/status", timeout=1.5) as resp:
+                            st = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                        if st.get("current_mode") != 20:
+                            continue
+                        from vibe_coding_helper import collect_vibe_coding_status, push_vibe_status_to_esp32
+                        info = collect_vibe_coding_status()
+                        sig = f"{info.get('agent_status')}|{info.get('progress')}|{info.get('focus')}|{len(info.get('tasks', []))}"
+                        if sig != last_sig:
+                            last_sig = sig
+                            push_vibe_status_to_esp32(esp_ip, status_data=info, show_on_station=False)
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_vibe_live_sync_loop, name="VibeLiveSyncThread", daemon=True).start()
             return True
 
     def stop(self):

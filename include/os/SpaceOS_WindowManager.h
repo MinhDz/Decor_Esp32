@@ -95,6 +95,15 @@ namespace TestDisplay {
   int  getMediaLyricsCount();
   String getCurrentMediaLyricLine();
 
+  // --- MÀN HÌNH GIÁM SÁT VIBE CODING / AGENT IDE (MODE 20) ---
+  // taskStates: 0=pending, 1=in_progress, 2=done, 3=failed
+  void setAgentVibeStatus(const String& ideName, const String& projectName, const String& statusStr,
+                          const String& focusText, const String& currentAction, int progressPct,
+                          const String taskTitles[], const uint8_t taskStates[], int taskCount,
+                          bool switchToMode = false);
+  void getAgentVibeStatus(String& ideName, String& projectName, String& statusStr,
+                          String& focusText, String& currentAction, int& progressPct, int& taskCount);
+
   // --- ĐỒNG BỘ & ĐIỀU KHIỂN TRỢ LÝ XIAOZHI AI (MODE 11 <-> WEB UI) ---
   void getXiaoZhiChatState(String& stateStr, String& userText, String& aiReply, String& emotion,
                            uint8_t& eyeState, int& volumePct, int& micLevelPct, uint32_t& turnId);

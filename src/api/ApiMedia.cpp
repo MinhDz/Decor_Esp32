@@ -608,6 +608,101 @@ namespace ApiMedia {
     server.send(200, "application/json", "{\"status\":\"ok\",\"count\":" + String(count) + "}");
   }
 
+  void handleClearRecordings(WebServer& server) {
+    int deleted = 0;
+    if (TestSDCard::isMounted() && StorageDriver::isHealthy()) {
+      if (StorageDriver::lock(pdMS_TO_TICKS(1500))) {
+        if (SD.exists("/recording")) {
+          File rDir = SD.open("/recording");
+          if (rDir && rDir.isDirectory()) {
+            std::vector<String> toDelete;
+            File f = rDir.openNextFile();
+            while (f) {
+              if (!f.isDirectory()) {
+                String fn = String(f.name());
+                int sl = fn.lastIndexOf('/');
+                if (sl >= 0) fn = fn.substring(sl + 1);
+                toDelete.push_back("/recording/" + fn);
+              }
+              f.close();
+              f = rDir.openNextFile();
+            }
+            rDir.close();
+            for (const String& path : toDelete) {
+              if (SD.remove(path)) deleted++;
+            }
+          }
+        }
+        StorageDriver::unlock();
+      }
+    }
+    TestDisplay::controlMediaPlayer("refresh", 0);
+    Serial.printf("🗑️ [SD CLEANUP] Đã xóa %d tệp ghi âm trong /recording!\n", deleted);
+    server.send(200, "application/json", "{\"status\":\"ok\",\"deleted\":" + String(deleted) + "}");
+  }
+
+  void handleAgentStatusPost(WebServer& server) {
+    if (!server.hasArg("plain")) {
+      server.send(400, "application/json", "{\"error\":\"Missing body\"}");
+      return;
+    }
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, server.arg("plain"));
+    if (err) {
+      server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+      return;
+    }
+
+    String ideName       = doc["ide"] | "ANTIGRAVITY IDE";
+    String projectName   = doc["project"] | "Decor_Esp32";
+    String statusStr     = doc["status"] | "ĐANG CODE";
+    String focusText     = doc["focus"] | "";
+    String currentAction = doc["action"] | "";
+    int    progressPct   = doc["progress"] | 0;
+    bool   switchMode    = doc["show"] | true;
+
+    String  taskTitles[12];
+    uint8_t taskStates[12] = {0};
+    int     taskCount = 0;
+
+    if (doc["tasks"].is<JsonArray>()) {
+      JsonArray arr = doc["tasks"].as<JsonArray>();
+      for (JsonObject t : arr) {
+        if (taskCount >= 12) break;
+        taskTitles[taskCount] = t["title"] | "";
+        String st = t["status"] | "pending";
+        st.toLowerCase();
+        if (st == "done" || st == "completed") taskStates[taskCount] = 2;
+        else if (st == "in_progress" || st == "running" || st == "active") taskStates[taskCount] = 1;
+        else if (st == "failed" || st == "error") taskStates[taskCount] = 3;
+        else taskStates[taskCount] = 0;
+        taskCount++;
+      }
+    }
+
+    TestDisplay::setAgentVibeStatus(ideName, projectName, statusStr, focusText, currentAction,
+                                    progressPct, taskTitles, taskStates, taskCount, switchMode);
+    server.send(200, "application/json", "{\"status\":\"ok\",\"mode\":20,\"task_count\":" + String(taskCount) + "}");
+  }
+
+  void handleAgentStatusGet(WebServer& server) {
+    String ideName, projectName, statusStr, focusText, currentAction;
+    int progressPct = 0, taskCount = 0;
+    TestDisplay::getAgentVibeStatus(ideName, projectName, statusStr, focusText, currentAction, progressPct, taskCount);
+    JsonDocument doc;
+    doc["ide"]          = ideName;
+    doc["project"]      = projectName;
+    doc["status"]       = statusStr;
+    doc["focus"]        = focusText;
+    doc["action"]       = currentAction;
+    doc["progress"]     = progressPct;
+    doc["task_count"]   = taskCount;
+    doc["current_mode"] = TestDisplay::getCurrentMode();
+    String out;
+    serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  }
+
   // ================================================================
   //          REST APIS STREAM ĐA PHƯƠNG TIỆN (VIDEO & AUDIO)
   // ================================================================
@@ -844,6 +939,11 @@ namespace ApiMedia {
     server.on("/api/media/upload", HTTP_POST, [&server]() { handleMediaUploadFinish(server); }, [&server]() { handleMediaUploadChunk(server); });
     server.on("/api/media/delete", HTTP_POST, [&server]() { handleMediaDelete(server); });
     server.on("/api/media/stream", HTTP_GET, [&server]() { handleMediaStream(server); });
+    server.on("/api/sd/clear_recordings", HTTP_POST, [&server]() { handleClearRecordings(server); });
+
+    // 2B. Giám sát Vibe Coding / Agent IDE (Mode 20)
+    server.on("/api/agent/status", HTTP_POST, [&server]() { handleAgentStatusPost(server); });
+    server.on("/api/agent/status", HTTP_GET, [&server]() { handleAgentStatusGet(server); });
 
     // 3. Web Browser / URL Video & Audio Stream
     server.on("/api/stream/video_frame", HTTP_POST, [&server]() { handleStreamVideoFinish(server); }, [&server]() { handleStreamVideoUpload(server); });

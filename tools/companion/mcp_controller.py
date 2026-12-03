@@ -201,6 +201,23 @@ MCP_TOOL_DEFINITIONS = [
         }
     },
     {
+        "name": "pc.vibe_coding.get_progress",
+        "description": "Đọc tiến độ hoàn thành công việc, danh sách task và hoạt động mà Agent đang thực hiện trong Antigravity IDE hoặc VS Code khi người dùng vibe coding (ví dụ: 'tiến độ hoàn thành công việc đến đâu rồi?', 'agent đang làm gì?', 'code xong chưa?'). Tự động hiển thị các task và tiến độ lên màn hình Trạm Decor ESP32.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "show_on_station": {
+                    "type": "boolean",
+                    "description": "Có tự động chuyển màn hình Trạm Decor sang chế độ hiển thị Task Vibe Coding (Mode 20) hay không. Mặc định là true."
+                },
+                "project_hint": {
+                    "type": "string",
+                    "description": "Tên dự án (tùy chọn)."
+                }
+            }
+        }
+    },
+    {
         "name": "pc.browser.open_url",
         "description": "Mở một trang web bất kỳ hoặc tìm kiếm Google bằng trình duyệt trên máy tính PC.",
         "inputSchema": {
@@ -621,10 +638,30 @@ def pc_play_zing_music(query: str, esp32_ip: str = "192.168.1.82") -> dict:
         }
 
 
+def pc_get_vibe_coding_progress(project_hint: str = "", show_on_station: bool = True, esp32_ip: str = "192.168.1.82") -> dict:
+    """Đọc tiến độ Vibe Coding từ Antigravity IDE / VS Code và đẩy lên màn hình Trạm Decor (Mode 20)."""
+    try:
+        from vibe_coding_helper import collect_vibe_coding_status, push_vibe_status_to_esp32
+        info = collect_vibe_coding_status(project_hint=project_hint)
+        if esp32_ip and esp32_ip != "0.0.0.0":
+            push_vibe_status_to_esp32(esp32_ip, status_data=info, show_on_station=show_on_station)
+        logger.info(f"💻 [VIBE CODING MCP] {info.get('project')} ({info.get('progress')}%) -> {info.get('focus')}")
+        return info
+    except Exception as e:
+        logger.error(f"Lỗi đọc tiến độ Vibe Coding: {e}")
+        return {"status": "error", "success": False, "message": f"Không thể đọc tiến độ Vibe Coding từ IDE: {e}"}
+
+
 def execute_pc_action(action: str, params: dict = None, esp32_ip: str = "192.168.1.82") -> dict:
     """Bộ điều phối thực thi các lệnh điều khiển PC."""
     params = params or {}
     act = (action or "").strip().lower()
+
+    if act in ("vibe_coding_progress", "pc.vibe_coding.get_progress", "get_vibe_progress", "ide_progress"):
+        project_hint = str(params.get("project_hint") or params.get("project") or "")
+        show_on_station = bool(params.get("show_on_station", True))
+        target_ip = params.get("esp_ip") or esp32_ip or "192.168.1.82"
+        return pc_get_vibe_coding_progress(project_hint=project_hint, show_on_station=show_on_station, esp32_ip=target_ip)
 
     if act in ("play_zing", "pc.music.play_zing", "self.media.play_zing", "zingmp3"):
         query = params.get("query") or params.get("song") or params.get("title") or ""
@@ -764,7 +801,7 @@ def execute_mcp_tool(tool_name: str, arguments: dict, esp32_ip: str = "") -> dic
         return execute_station_mcp_tool(esp32_ip, name, args)
 
     # Nếu tên rút gọn của lệnh PC
-    if name in ("play_zing", "schedule_shutdown", "power_control", "get_clipboard", "set_clipboard", "open_app", "open_youtube", "open_url"):
+    if name in ("play_zing", "vibe_coding_progress", "get_vibe_progress", "schedule_shutdown", "power_control", "get_clipboard", "set_clipboard", "open_app", "open_youtube", "open_url"):
         return execute_pc_action(name, args, esp32_ip=esp32_ip)
 
     return {"status": "error", "success": False, "message": f"Không tìm thấy công cụ MCP: {name}"}
