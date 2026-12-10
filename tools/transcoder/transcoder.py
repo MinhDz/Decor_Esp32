@@ -439,7 +439,8 @@ class StreamSession:
             self.stop_locked()
 
             self.esp_ip = esp_ip
-            self.fps = fps
+            self.fps = max(1, min(30, int(fps)))
+            fps = self.fps
             self.resolution = resolution
             self.volume = max(0, min(100, volume))
             _sync_volume_to_esp32(self.esp_ip, self.volume)
@@ -475,14 +476,16 @@ class StreamSession:
                 else:
                     vf = "scale=240:240:force_original_aspect_ratio=decrease,pad=240:240:(ow-iw)/2:(oh-ih)/2:black,format=yuvj420p"
 
+                q_val = "11" if fps > 20 else "9"
                 v_cmd = [
-                    FFMPEG_EXE, "-hide_banner", "-loglevel", "warning"
+                    FFMPEG_EXE, "-hide_banner", "-loglevel", "warning",
+                    "-fflags", "nobuffer", "-flags", "low_delay"
                 ] + get_net_opts(v_url) + [
                     "-i", v_url,
                     "-an",
                     "-vf", vf,
                     "-r", str(fps),
-                    "-q:v", "7",
+                    "-q:v", q_val,
                     "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"
                 ]
                 self.proc_video = subprocess.Popen(v_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=65536, **_win_no_window_kwargs())
@@ -673,12 +676,10 @@ class StreamSession:
                         self.last_frame_jpeg = frame_bytes
                         self.frame_cond.notify_all()
 
-                    while self.is_running:
-                        try:
-                            self.packet_queue.put((pts_ms, seq, 2, frame_bytes), timeout=0.1)
-                            break
-                        except Exception:
-                            continue
+                    try:
+                        self.packet_queue.put((pts_ms, seq, 2, frame_bytes), timeout=0.05)
+                    except Exception:
+                        self.video_frames_dropped += 1
 
             except Exception as e:
                 logger.error(f"Lỗi trong Video Reader: {e}")
@@ -700,7 +701,7 @@ class StreamSession:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
-                s.settimeout(5.0)
+                s.settimeout(2.5)
                 s.connect((self.esp_ip, 12345))
                 tcp_sock = s
                 logger.info(f"⚡ [SSUP UNIFIED] Đã kết nối TCP thành công tới ESP32 (Port 12345): {self.esp_ip}")
@@ -825,6 +826,14 @@ class StreamSession:
             for retry in range(2):
                 if not tcp_sock:
                     tcp_sock = connect_sock()
+                    if tcp_sock:
+                        try:
+                            re_sync = struct.pack("!4sBBHII", b"USP1", 3, 0, 0, int(pts_ms) & 0xFFFFFFFF, 0)
+                            tcp_sock.sendall(re_sync)
+                            start_wall_time = time.time()
+                            start_pts_ms = pts_ms
+                        except Exception:
+                            pass
                 if tcp_sock:
                     try:
                         tcp_sock.sendall(hdr + payload)
@@ -1582,7 +1591,9 @@ HTML_DASHBOARD = """
           <select id="fps">
             <option value="12">12 FPS (Mạng yếu)</option>
             <option value="15" selected>15 FPS (Chuẩn mượt mà & ổn định)</option>
-            <option value="20">20 FPS (Tối đa)</option>
+            <option value="20">20 FPS (Cao)</option>
+            <option value="24">24 FPS (Rất mượt)</option>
+            <option value="30">30 FPS (Tối đa)</option>
           </select>
         </div>
       </div>

@@ -10533,7 +10533,7 @@
   let s_micStream = null;
   let s_isSendingAudio = false;
 
-  let s_streamFps = 12;
+  let s_streamFps = 15;
   let s_jpegQuality = 0.40;
   let s_frameCount = 0;
   let s_lastFpsCalcTime = Date.now();
@@ -10615,7 +10615,8 @@
                 <div style="display:flex;gap:6px;">
                   <button class="stream-preset-pill" onclick="window.setStreamFps(10)">10 FPS</button>
                   <button class="stream-preset-pill" style="border-color:#38bdf8;color:#38bdf8;" onclick="window.setStreamFps(15)">15 FPS (Chuẩn)</button>
-                  <button class="stream-preset-pill" onclick="window.setStreamFps(20)">20 FPS (Tối đa)</button>
+                  <button class="stream-preset-pill" onclick="window.setStreamFps(20)">20 FPS</button>
+                  <button class="stream-preset-pill" onclick="window.setStreamFps(30)">30 FPS (Tối đa)</button>
                 </div>
               </div>
               <div class="stream-param-row" style="margin-top:8px;">
@@ -10827,7 +10828,7 @@
 
       // AbortController 650ms: Đủ thời gian cho mạng Wi-Fi và ESP32 giải mã, tránh abort sớm gây nghẽn socket
       const ctrl = new AbortController();
-      const tid = setTimeout(() => ctrl.abort(), 650);
+      const tid = setTimeout(() => ctrl.abort(), 450);
 
       const fd = new FormData();
       fd.append('f', blob);
@@ -10855,16 +10856,15 @@
         const rttEl = document.getElementById('st-stat-rtt');
         if (rttEl) rttEl.innerText = '~' + rtt + 'ms';
 
-        // Nhịp gửi thích ứng (Adaptive Pacing): Bù trừ độ trễ mạng để luôn đạt FPS mục tiêu
-        // Khi audio đang hoạt động, duy trì "khoảng thở vàng" tối thiểu 35ms để ESP32 ưu tiên nhận Audio PCM
-        const minGap = s_audioProcessor ? 35 : 10;
+        // Nhịp gửi thích ứng (Adaptive Pacing): đạt 15-30 FPS mượt mà theo RTT thực tế
+        const minGap = s_audioProcessor ? 12 : 4;
         const remainingDelay = Math.max(minGap, targetInterval - rtt);
         scheduleNextVideoFrame(remainingDelay);
       })
       .catch(() => {
         clearTimeout(tid);
-        // Nếu bị nghẽn mạng: dừng nhẹ 80ms để ESP32 giải phóng kết nối TCP trước khi gửi frame mới
-        scheduleNextVideoFrame(80);
+        // Nếu bị nghẽn mạng: dừng nhẹ 25ms rồi gửi tiếp frame mới nhất, không đứng hình
+        scheduleNextVideoFrame(25);
       });
     }, 'image/jpeg', s_jpegQuality);
   }

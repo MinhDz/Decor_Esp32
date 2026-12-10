@@ -56,6 +56,7 @@ namespace {
   static unsigned long     s_firstPacketArrivalMs = 0;
   static unsigned long     s_playbackStartTimeMs  = 0;
   static uint32_t          s_playbackStartPts     = 0;
+  static volatile bool     s_videoNeedsResync     = false;
 
   static bool ensureVideoRingSlots() {
     if (!psramFound()) return false;
@@ -256,7 +257,7 @@ namespace {
         tv.tv_sec = 6;
         tv.tv_usec = 0;
         setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        int rcvbuf = 16384; // 16KB tối ưu cho TCP Wi-Fi LAN, giải phóng 16KB SRAM quý giá chống tràn Heap
+        int rcvbuf = 32768; // 32KB tối ưu cho TCP Wi-Fi LAN 15-30 FPS, chống stall zero-window
         setsockopt(clientSock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
         Serial.println("⚡ [UNIFIED STREAM] Transcoder PC đã kết nối luồng SSUP ghép kênh (Audio+Video)!");
@@ -746,8 +747,13 @@ void WebStreamManager::loop() {
     taskEXIT_CRITICAL(&s_audioRingMux);
 
     bool ready = false;
+    // Ngưỡng 0: Luồng Live không gắn PTS (Browser/HTTP Stream) -> phát tức thì, không chờ prebuffer
+    if (vCount > 0 && aCount == 0 && s_videoRing[s_videoTail].valid &&
+        s_videoRing[s_videoTail].pts == 0 && s_videoRing[s_videoTail].seq == 0) {
+      ready = true;
+    }
     // Ngưỡng 1: Đủ 8 frames video và 12,000 mẫu âm thanh (~0.75s)
-    if (vCount >= VIDEO_PREBUFFER_THRESHOLD && aCount >= 12000) {
+    else if (vCount >= VIDEO_PREBUFFER_THRESHOLD && aCount >= 12000) {
       ready = true;
     }
     // Ngưỡng 2: Luồng chỉ có video (không có audio) và tích lũy >= 10 frames
@@ -761,6 +767,7 @@ void WebStreamManager::loop() {
 
     if (ready) {
       s_isPrebuffering = false;
+      s_videoNeedsResync = false;
       s_playbackStartTimeMs = millis();
       taskENTER_CRITICAL(&s_videoRingMux);
       s_playbackStartPts = (s_videoRingCount > 0 && s_videoRing[s_videoTail].valid) ? s_videoRing[s_videoTail].pts : 0;
@@ -785,8 +792,12 @@ void WebStreamManager::loop() {
 
     if (vCount == 0 && aCount == 0 && s_lastVideoFrameMs > 0 && (now - s_lastVideoFrameMs > 800)) {
       s_isPrebuffering = true;
+      s_videoNeedsResync = false;
       s_firstPacketArrivalMs = now;
       Serial.println("⏳ [STREAM SYNC] Bộ đệm cạn (Jitter Starvation)! Tạm dừng để Prebuffering lại...");
+    } else if (vCount == 0 && aCount > 0 && s_lastVideoFrameMs > 0 && (now - s_lastVideoFrameMs > 1200)) {
+      // Wi-Fi nghẽn video trong khi audio vẫn còn đệm -> đánh dấu resync đồng hồ cho frame video tiếp theo
+      s_videoNeedsResync = true;
     } else if (vCount > 0) {
       uint32_t currentClockMs = now - s_playbackStartTimeMs;
       uint32_t targetPts = s_playbackStartPts + currentClockMs;
@@ -794,35 +805,77 @@ void WebStreamManager::loop() {
       taskENTER_CRITICAL(&s_videoRingMux);
       QueuedVideoFrame* cur = &s_videoRing[s_videoTail];
       uint32_t fPts = cur->pts;
+      uint16_t fSeq = cur->seq;
       size_t   fLen = cur->len;
       uint8_t* fData = cur->data;
       bool     fValid = cur->valid;
       taskEXIT_CRITICAL(&s_videoRingMux);
 
       if (fValid && fData && fLen > 0) {
-        if (fPts > targetPts + 10) {
-          // Khung hình ở tương lai: chưa đến thời điểm vẽ -> nhường nhịp cho các task khác
-        } else if (targetPts > fPts && (targetPts - fPts > 120)) {
-          // Khung hình bị trễ hơn 120ms: DROP ngay để đuổi kịp nhịp âm thanh
-          taskENTER_CRITICAL(&s_videoRingMux);
-          cur->valid = false;
-          s_videoTail = (s_videoTail + 1) % VIDEO_RING_CAPACITY;
-          s_videoRingCount--;
-          s_videoFramesDropped++;
-          taskEXIT_CRITICAL(&s_videoRingMux);
+        // 1. Luồng Live HTTP/Browser (pts == 0 && seq == 0): luôn lấy frame mới nhất và vẽ ngay lập tức!
+        if (fPts == 0 && fSeq == 0) {
+          while (vCount > 1) {
+            taskENTER_CRITICAL(&s_videoRingMux);
+            s_videoRing[s_videoTail].valid = false;
+            s_videoTail = (s_videoTail + 1) % VIDEO_RING_CAPACITY;
+            s_videoRingCount--;
+            vCount = s_videoRingCount;
+            cur = &s_videoRing[s_videoTail];
+            fLen = cur->len;
+            fData = cur->data;
+            fValid = cur->valid;
+            s_videoFramesDropped++;
+            taskEXIT_CRITICAL(&s_videoRingMux);
+          }
+          if (fValid && fData && fLen > 0) {
+            s_isDisplayRendering = true;
+            TestDisplay::drawStreamJpegFrame(fData, fLen);
+            s_isDisplayRendering = false;
+            taskENTER_CRITICAL(&s_videoRingMux);
+            cur->valid = false;
+            s_videoTail = (s_videoTail + 1) % VIDEO_RING_CAPACITY;
+            if (s_videoRingCount > 0) s_videoRingCount--;
+            s_videoFrameCount++;
+            s_fpsFrameCounter++;
+            taskEXIT_CRITICAL(&s_videoRingMux);
+          }
         } else {
-          // Khung hình đúng nhịp! Tiến hành giải mã và vẽ lên màn hình ST7789
-          s_isDisplayRendering = true;
-          TestDisplay::drawStreamJpegFrame(fData, fLen);
-          s_isDisplayRendering = false;
+          // 2. Luồng SSUP có PTS: tự động đồng bộ lại nếu vừa phục hồi sau nghẽn Wi-Fi hoặc PTS nhảy cóc
+          if (s_videoNeedsResync || (fPts > targetPts + 600)) {
+            s_playbackStartTimeMs = now;
+            s_playbackStartPts = fPts;
+            targetPts = fPts;
+            s_videoNeedsResync = false;
+          }
 
-          taskENTER_CRITICAL(&s_videoRingMux);
-          cur->valid = false;
-          s_videoTail = (s_videoTail + 1) % VIDEO_RING_CAPACITY;
-          s_videoRingCount--;
-          s_videoFrameCount++;
-          s_fpsFrameCounter++;
-          taskEXIT_CRITICAL(&s_videoRingMux);
+          if (fPts > targetPts + 8) {
+            // Khung hình ở tương lai: chưa đến thời điểm vẽ -> nhường nhịp
+          } else if (targetPts > fPts && (targetPts - fPts > 150) && vCount > 1) {
+            // Chỉ DROP frame trễ khi vẫn còn frame mới hơn ở phía sau (vCount > 1)
+            taskENTER_CRITICAL(&s_videoRingMux);
+            cur->valid = false;
+            s_videoTail = (s_videoTail + 1) % VIDEO_RING_CAPACITY;
+            s_videoRingCount--;
+            s_videoFramesDropped++;
+            taskEXIT_CRITICAL(&s_videoRingMux);
+          } else {
+            // Vẽ frame (nếu chỉ còn 1 frame bị trễ nhẹ sau nghẽn Wi-Fi thì vẫn vẽ và resync để không đứng hình!)
+            if (targetPts > fPts && (targetPts - fPts > 350)) {
+              s_playbackStartTimeMs = now;
+              s_playbackStartPts = fPts;
+            }
+            s_isDisplayRendering = true;
+            TestDisplay::drawStreamJpegFrame(fData, fLen);
+            s_isDisplayRendering = false;
+
+            taskENTER_CRITICAL(&s_videoRingMux);
+            cur->valid = false;
+            s_videoTail = (s_videoTail + 1) % VIDEO_RING_CAPACITY;
+            s_videoRingCount--;
+            s_videoFrameCount++;
+            s_fpsFrameCounter++;
+            taskEXIT_CRITICAL(&s_videoRingMux);
+          }
         }
       } else {
         taskENTER_CRITICAL(&s_videoRingMux);
@@ -849,7 +902,7 @@ bool WebStreamManager::queueVideoFrame(const uint8_t* jpegData, size_t len, uint
     return false;
   }
 
-  if (millis() - s_lastStopMs < 1200) {
+  if (millis() - s_lastStopMs < 250) {
     s_videoFramesDropped++;
     return false;
   }
