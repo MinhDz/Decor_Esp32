@@ -14,6 +14,8 @@ logger = logging.getLogger("CompanionConfig")
 
 APP_NAME = "DecorSpaceCompanion"
 APP_TITLE = "Decor Space Station Companion"
+APP_VERSION = "v3.4.5"
+GITHUB_REPO = "MinhDz/Decor_Esp32"
 REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 DEFAULT_CONFIG = {
@@ -36,7 +38,9 @@ DEFAULT_CONFIG = {
     "openai_base_url": "https://api.deepseek.com",
     "openai_model": "deepseek-reasoner",
     "autostart": True,
-    "notify_on_startup": True
+    "notify_on_startup": True,
+    "auto_update_app": False,
+    "last_notified_app_version": ""
 }
 
 def get_base_dir():

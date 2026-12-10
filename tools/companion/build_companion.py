@@ -50,6 +50,7 @@ def build_exe():
         "--hidden-import=zingmp3_helper",
         "--hidden-import=vibe_coding_helper",
         "--hidden-import=agent_decision_helper",
+        "--hidden-import=app_updater",
         "--hidden-import=tkinter",
         "--hidden-import=tkinter.ttk",
         "--hidden-import=tkinter.messagebox",

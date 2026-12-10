@@ -241,8 +241,14 @@ class SystemTrayApp:
                 self._on_toggle_autostart,
                 checked=lambda it: self.cfg_manager.is_windows_autostart_enabled()
             ),
+            item(
+                "☑️ Tự động cập nhật App từ GitHub",
+                self._on_toggle_auto_update,
+                checked=lambda it: self.cfg_manager.load_config().get("auto_update_app", False)
+            ),
             Menu.SEPARATOR,
             item("⚙️ Cài đặt & Cấu hình...", self._on_open_settings),
+            item("ℹ️ Giới thiệu & Cập nhật (About)...", self._on_open_about_dialog),
             item("🔄 Khởi động lại dịch vụ", self._on_restart_services),
             item("❌ Thoát ứng dụng", self._on_exit)
         )
@@ -284,6 +290,8 @@ class SystemTrayApp:
 
         # Chạy thread cập nhật trạng thái khay
         threading.Thread(target=self._status_updater, name="TrayStatusUpdater", daemon=True).start()
+        # Chạy thread kiểm tra bản cập nhật App từ GitHub Releases
+        threading.Thread(target=self._app_update_loop, name="AppUpdateChecker", daemon=True).start()
 
         # Hiển thị thông báo chào mừng
         cfg = self.cfg_manager.load_config()
@@ -300,6 +308,216 @@ class SystemTrayApp:
 
         logger.info("System Tray App đang chạy (run_detached)...")
         self.icon.run_detached()
+
+    def _on_toggle_auto_update(self, icon, item):
+        cfg = self.cfg_manager.load_config()
+        new_val = not cfg.get("auto_update_app", False)
+        cfg["auto_update_app"] = new_val
+        self.cfg_manager.save_config(cfg)
+        logger.info(f"Đã chuyển chế độ Tự động cập nhật App từ GitHub: {new_val}")
+        if self.icon:
+            mode_txt = "TỰ ĐỘNG cập nhật khi có bản mới trên GitHub" if new_val else "THỦ CÔNG (chỉ nhắc nhở Toast)"
+            self.icon.notify(f"Đã bật chế độ: {mode_txt}", "Decor Space Companion")
+
+    def _app_update_loop(self):
+        """Kiểm tra bản cập nhật mới của DecorSpaceCompanion từ GitHub Releases."""
+        from app_updater import check_github_app_update, download_and_apply_app_update
+        time.sleep(8.0)
+        while self._running:
+            try:
+                info = check_github_app_update(timeout=8.0)
+                if info.get("has_update"):
+                    latest_ver = info.get("latest_version", "")
+                    dl_url = info.get("download_url", "")
+                    cfg = self.cfg_manager.load_config()
+                    auto_upd = bool(cfg.get("auto_update_app", False))
+
+                    if auto_upd and getattr(sys, "frozen", False):
+                        logger.info(f"🔄 [AUTO UPDATE] Phát hiện bản mới {latest_ver}, đang tự động cập nhật...")
+                        if self.icon:
+                            self.icon.notify(
+                                f"Đang tự động tải bản cập nhật {latest_ver} từ GitHub...",
+                                "Decor Space Companion"
+                            )
+                        def _cleanup_before_restart():
+                            self._running = False
+                            self.telemetry.stop()
+                            self.transcoder.stop()
+                            self.ai_gateway.stop()
+                            if self.icon:
+                                self.icon.stop()
+                        download_and_apply_app_update(dl_url, on_before_restart=_cleanup_before_restart)
+                    else:
+                        if cfg.get("last_notified_app_version") != latest_ver:
+                            cfg["last_notified_app_version"] = latest_ver
+                            self.cfg_manager.save_config(cfg)
+                            if self.icon:
+                                self.icon.notify(
+                                    f"Đã có bản cập nhật mới {latest_ver} trên GitHub!\nMở 'Giới thiệu & Cập nhật (About)' để nâng cấp.",
+                                    "Cập nhật Decor Space Companion"
+                                )
+            except Exception as e:
+                logger.debug(f"App update loop error: {e}")
+            # Kiểm tra lại mỗi 4 giờ
+            for _ in range(1440):
+                if not self._running:
+                    break
+                time.sleep(10.0)
+
+    def _on_open_about_dialog(self, icon, item):
+        def _show_about():
+            import tkinter as tk
+            from tkinter import ttk, messagebox
+            from config import APP_VERSION, GITHUB_REPO
+            from app_updater import check_github_app_update, download_and_apply_app_update
+
+            win = tk.Tk()
+            win.title("Giới thiệu & Cập nhật - Decor Space Companion")
+            win.geometry("500x480")
+            win.configure(bg="#181825")
+            win.attributes("-topmost", True)
+
+            # Header
+            hdr = tk.Frame(win, bg="#1e1e2e", pady=12, padx=16)
+            hdr.pack(fill="x")
+            tk.Label(hdr, text="🚀 Decor Space Station Companion", bg="#1e1e2e", fg="#89b4fa", font=("Segoe UI", 13, "bold")).pack(anchor="w")
+            tk.Label(hdr, text=f"Phiên bản hiện tại: {APP_VERSION}  |  Repo: github.com/{GITHUB_REPO}", bg="#1e1e2e", fg="#a6e3a1", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(2, 0))
+
+            # Intro Card
+            intro = tk.Frame(win, bg="#181825", padx=16, pady=8)
+            intro.pack(fill="x")
+            tk.Label(
+                intro,
+                text=(
+                    "Ứng dụng đồng hành trên PC cho Trạm Decor Vũ Trụ (ESP32-S3):\n"
+                    "• PC HUD Telemetry: Gửi thông số CPU/RAM/GPU theo thời gian thực.\n"
+                    "• Web Transcoder (Port 5050): Stream YouTube/Video & Zing MP3 15–30 FPS.\n"
+                    "• AI Gateway 2.0 (Port 8765): Trợ lý AI giọng nói, MCP & Xác nhận Agent rảnh tay."
+                ),
+                justify="left",
+                bg="#181825",
+                fg="#cdd6f4",
+                font=("Segoe UI", 9),
+            ).pack(anchor="w")
+
+            # Update Mode Selection
+            cfg = self.cfg_manager.load_config()
+            mode_frame = tk.LabelFrame(win, text=" Chế độ cập nhật ứng dụng từ GitHub ", bg="#181825", fg="#89b4fa", font=("Segoe UI", 9, "bold"), padx=12, pady=8)
+            mode_frame.pack(fill="x", padx=16, pady=(4, 8))
+
+            auto_var = tk.BooleanVar(value=bool(cfg.get("auto_update_app", False)))
+
+            def _save_mode():
+                c = self.cfg_manager.load_config()
+                c["auto_update_app"] = bool(auto_var.get())
+                self.cfg_manager.save_config(c)
+
+            tk.Radiobutton(
+                mode_frame, text="Thủ công (Chỉ hiện thông báo Toast nhắc nhở khi có bản mới)",
+                variable=auto_var, value=False, command=_save_mode,
+                bg="#181825", fg="#cdd6f4", selectcolor="#313244", activebackground="#181825", font=("Segoe UI", 9)
+            ).pack(anchor="w")
+            tk.Radiobutton(
+                mode_frame, text="Tự động tải & cập nhật ngay khi có bản Release mới trên GitHub",
+                variable=auto_var, value=True, command=_save_mode,
+                bg="#181825", fg="#a6e3a1", selectcolor="#313244", activebackground="#181825", font=("Segoe UI", 9)
+            ).pack(anchor="w", pady=(2, 0))
+
+            # Update Status + Changelog
+            status_lbl = tk.Label(win, text="Nhấn 'Kiểm tra cập nhật' để kiểm tra phiên bản mới trên GitHub...", bg="#181825", fg="#f9e2af", font=("Segoe UI", 9, "bold"), wraplength=460, justify="left")
+            status_lbl.pack(anchor="w", padx=16, pady=(4, 4))
+
+            log_box = tk.Text(win, height=7, bg="#1e1e2e", fg="#cdd6f4", font=("Segoe UI", 8), relief="flat", padx=8, pady=6)
+            log_box.pack(fill="both", expand=True, padx=16)
+            log_box.insert("1.0", "Sẵn sàng kiểm tra GitHub Releases...")
+            log_box.config(state="disabled")
+
+            prog = ttk.Progressbar(win, mode="determinate", maximum=100)
+            prog.pack(fill="x", padx=16, pady=(8, 4))
+
+            state = {"info": None}
+
+            btn_row = tk.Frame(win, bg="#181825", padx=16, pady=10)
+            btn_row.pack(fill="x")
+
+            btn_update = tk.Button(btn_row, text="⬇️ Tải & Cập nhật ngay", state="disabled", bg="#a6e3a1", fg="#11111b", font=("Segoe UI", 9, "bold"), relief="flat", padx=12, pady=6)
+            btn_check = tk.Button(btn_row, text="🔍 Kiểm tra cập nhật", bg="#89b4fa", fg="#11111b", font=("Segoe UI", 9, "bold"), relief="flat", padx=12, pady=6)
+
+            def _do_check():
+                btn_check.config(state="disabled")
+                status_lbl.config(text="Đang kết nối GitHub Releases...", fg="#89b4fa")
+
+                def _worker():
+                    info = check_github_app_update(timeout=8.0)
+                    state["info"] = info
+
+                    def _ui():
+                        btn_check.config(state="normal")
+                        if info.get("error"):
+                            status_lbl.config(text=f"⚠️ Không thể kiểm tra GitHub: {info['error']}", fg="#f38ba8")
+                            return
+                        latest = info.get("latest_version", APP_VERSION)
+                        chg = info.get("changelog") or "Không có mô tả thay đổi."
+                        log_box.config(state="normal")
+                        log_box.delete("1.0", "end")
+                        log_box.insert("1.0", chg)
+                        log_box.config(state="disabled")
+                        if info.get("has_update"):
+                            sz_mb = round(info.get("asset_size", 0) / (1024 * 1024), 1)
+                            status_lbl.config(text=f"🎉 Có bản mới {latest} ({sz_mb} MB)! Bạn có thể cập nhật ngay.", fg="#a6e3a1")
+                            btn_update.config(state="normal")
+                        else:
+                            status_lbl.config(text=f"✅ Bạn đang dùng phiên bản mới nhất ({APP_VERSION}).", fg="#a6e3a1")
+                            btn_update.config(state="disabled")
+
+                    win.after(0, _ui)
+
+                threading.Thread(target=_worker, daemon=True).start()
+
+            def _do_update():
+                info = state.get("info") or {}
+                dl_url = info.get("download_url")
+                if not dl_url:
+                    return
+                btn_update.config(state="disabled")
+                btn_check.config(state="disabled")
+                status_lbl.config(text="⬇️ Đang tải bản cập nhật từ GitHub...", fg="#89b4fa")
+
+                def _worker():
+                    def _prog(pct):
+                        win.after(0, lambda p=pct: (prog.configure(value=p), status_lbl.config(text=f"⬇️ Đang tải bản cập nhật... {p}%")))
+
+                    def _cleanup():
+                        self._running = False
+                        self.telemetry.stop()
+                        self.transcoder.stop()
+                        self.ai_gateway.stop()
+                        if self.icon:
+                            self.icon.stop()
+
+                    ok, msg = download_and_apply_app_update(dl_url, progress_cb=_prog, on_before_restart=_cleanup)
+                    if not ok:
+                        win.after(0, lambda: (
+                            status_lbl.config(text=f"❌ {msg}", fg="#f38ba8"),
+                            btn_check.config(state="normal"),
+                            btn_update.config(state="normal"),
+                            messagebox.showwarning("Cập nhật", msg, parent=win)
+                        ))
+
+                threading.Thread(target=_worker, daemon=True).start()
+
+            btn_check.config(command=_do_check)
+            btn_update.config(command=_do_update)
+
+            btn_check.pack(side="left")
+            btn_update.pack(side="left", padx=(8, 0))
+            tk.Button(btn_row, text="🌐 Mở GitHub", command=lambda: webbrowser.open(f"https://github.com/{GITHUB_REPO}/releases"), bg="#313244", fg="#cdd6f4", font=("Segoe UI", 9), relief="flat", padx=10, pady=6).pack(side="right", padx=(8, 0))
+            tk.Button(btn_row, text="Đóng", command=win.destroy, bg="#45475a", fg="#cdd6f4", font=("Segoe UI", 9), relief="flat", padx=10, pady=6).pack(side="right")
+
+            win.after(200, _do_check)
+            win.mainloop()
+
+        threading.Thread(target=_show_about, daemon=True).start()
 
     def run(self):
         """Khởi động System Tray Icon ở chế độ chặn (fallback)."""
