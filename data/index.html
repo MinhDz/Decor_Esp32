@@ -10623,6 +10623,11 @@
                 <input type="range" id="stream-jpeg-qual" min="30" max="80" value="45" style="width:120px;" onchange="window.setStreamQuality(this.value)">
                 <span id="stream-qual-txt" style="color:#38bdf8;font-weight:700;">45% (Mượt)</span>
               </div>
+              <div class="stream-param-row" style="margin-top:8px;">
+                <span>🔊 Âm lượng Loa Trạm:</span>
+                <input type="range" id="stream-vol-slider" min="0" max="100" step="5" value="75" style="width:120px;" oninput="document.getElementById('stream-vol-val').innerText=this.value+'%'" onchange="window.setSpeakerVolume(this.value)">
+                <span id="stream-vol-val" style="color:#10b981;font-weight:700;">75%</span>
+              </div>
             </div>
           </div>
 
@@ -10733,12 +10738,26 @@
   };
 
   window.setSpeakerVolume = async function(vol) {
+    const v = Math.max(0, Math.min(100, parseInt(vol) || 0));
     const valEl = document.getElementById('stream-vol-val');
-    if (valEl) valEl.innerText = vol + '%';
+    if (valEl) valEl.innerText = v + '%';
+    const slEl = document.getElementById('stream-vol-slider');
+    if (slEl) slEl.value = v;
+    const medSl = document.getElementById('web-media-vol-slider');
+    if (medSl) medSl.value = v;
+    const medVal = document.getElementById('web-media-vol-val');
+    if (medVal) medVal.innerText = v + '%';
     await fetch('/api/media/control', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'volume', value: parseInt(vol) })
+      body: JSON.stringify({ action: 'volume', value: v })
+    }).catch(()=>{});
+    const hostInput = document.getElementById('pc-transcoder-host-input');
+    const host = (hostInput && hostInput.value.trim()) ? hostInput.value.trim() : (localStorage.getItem('pc_transcoder_host') || 'localhost');
+    fetch('http://' + host + ':5050/api/volume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ volume: v })
     }).catch(()=>{});
   };
 

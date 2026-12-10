@@ -1841,7 +1841,7 @@ namespace AudioDriver {
       int avgAmp = (toRead > 0) ? (int)(sumAmp / (toRead / 8 + 1)) : 0;
       s_streamVoiceEnergy = (uint8_t)constrain(avgAmp / 110, 0, 100);
 
-      int vol = max(musicVolumePct, xiaozhiVolumePct);
+      int vol = (!WebStreamManager::isAudioStreaming() && XiaoZhiClient::isConversationActive()) ? xiaozhiVolumePct : musicVolumePct;
       float volScale = (vol > 0) ? ((float)vol / 100.0f) : 0.0f;
       for (size_t j = 0; j < toRead; j++) {
         int32_t s = (int32_t)(monoChunk[j] * volScale);
@@ -2004,7 +2004,7 @@ namespace AudioDriver {
       stopVoicePlaybackAsync();
     }
 
-    int vol = max(musicVolumePct, xiaozhiVolumePct);
+    int vol = (!WebStreamManager::isAudioStreaming() && XiaoZhiClient::isConversationActive()) ? xiaozhiVolumePct : musicVolumePct;
     float volScale = (vol > 0) ? ((float)vol / 100.0f) : 0.0f;
     const size_t CHUNK = 256;
     int16_t stereoChunk[CHUNK * 2];

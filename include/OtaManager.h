@@ -4,13 +4,14 @@
 
 #define SYSTEM_DEVICE_NAME    "Trạm Decor Vũ Trụ"
 #define SYSTEM_OS_NAME        "Space OS"
-#define FIRMWARE_VERSION      "v3.4.4"
+#define FIRMWARE_VERSION      "v3.4.5"
 #define FIRMWARE_BUILD_DATE   __DATE__ " " __TIME__
 
 struct OtaUpdateInfo {
   bool   hasUpdate;
   String latestVersion;
   String downloadUrl;
+  String webUrl;
   String changelog;
   size_t binSize;
 };

@@ -1,4 +1,5 @@
 #include "OtaManager.h"
+#include <LittleFS.h>
 #include "tests/TestDisplay.h"
 #include <Update.h>
 #include <esp_ota_ops.h>
@@ -138,6 +139,7 @@ bool OtaManager::checkCloudUpdate(OtaUpdateInfo& info, const String& manifestUrl
 
   info.latestVersion = doc["version"] | "";
   info.downloadUrl   = doc["bin_url"] | "";
+  info.webUrl        = doc["web_url"] | "https://raw.githubusercontent.com/MinhDz/Decor_Esp32/main/release/index.html.gz";
   info.changelog     = doc["changelog"] | "";
   info.binSize       = doc["size"] | 0;
 
@@ -225,6 +227,48 @@ bool OtaManager::startCloudUpdate(const String& binUrl) {
 
   if (Update.end(true)) {
     Serial.println("✅ [CLOUD OTA] Nạp firmware thành công 100%!");
+    // Tự động tải và cập nhật giao diện Web UI (/index.html.gz) vào LittleFS từ GitHub
+    drawMinimalOtaProgress("Cap nhat Web UI...", 95);
+    {
+      String webUrl = "https://raw.githubusercontent.com/MinhDz/Decor_Esp32/main/release/index.html.gz?t=" + String(millis());
+      WiFiClientSecure wClient;
+      wClient.setInsecure();
+      HTTPClient wHttp;
+      wHttp.setTimeout(12000);
+      if (wHttp.begin(wClient, webUrl) && wHttp.GET() == HTTP_CODE_OK) {
+        int wLen = wHttp.getSize();
+        File wf = LittleFS.open("/index.html.gz.tmp", "w");
+        if (wf) {
+          WiFiClient* ws = wHttp.getStreamPtr();
+          uint8_t wbuf[1024];
+          int wWritten = 0;
+          while (wHttp.connected() && (wLen > 0 ? (wWritten < wLen) : true)) {
+            size_t avail = ws->available();
+            if (avail > 0) {
+              int r = ws->readBytes(wbuf, min(avail, sizeof(wbuf)));
+              if (r > 0) {
+                wf.write(wbuf, r);
+                wWritten += r;
+              }
+            } else {
+              if (wLen <= 0 && !ws->available()) break;
+              delay(1);
+            }
+          }
+          wf.close();
+          if (wWritten > 10000) {
+            if (LittleFS.exists("/index.html.gz")) LittleFS.remove("/index.html.gz");
+            LittleFS.rename("/index.html.gz.tmp", "/index.html.gz");
+            Serial.printf("✅ [CLOUD OTA] Đã cập nhật /index.html.gz (%d bytes)\n", wWritten);
+          } else {
+            LittleFS.remove("/index.html.gz.tmp");
+          }
+        }
+        wHttp.end();
+      } else {
+        wHttp.end();
+      }
+    }
     drawMinimalOtaProgress("Hoan tat! Dang reboot...", 100);
     delay(2000);
     ESP.restart();

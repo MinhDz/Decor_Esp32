@@ -1,9 +1,11 @@
 {
-  "version": "v3.4.4",
+  "version": "v3.4.5",
   "name": "Space OS",
   "build_date": "2026-12-10",
   "bin_url": "https://raw.githubusercontent.com/MinhDz/Decor_Esp32/main/release/firmware.bin",
-  "release_url": "https://github.com/MinhDz/Decor_Esp32/releases/download/v3.4.4/firmware.bin",
-  "size": 2274752,
-  "changelog": "🚀 Space OS v3.4.4 (2026-12-03):\n- feat(v3.4.4): exclude /recording from media player, add /api/sd/clear_recordings, and add Vibe Coding Agent Monitor (Mode 20 + MCP)"
+  "web_url": "https://raw.githubusercontent.com/MinhDz/Decor_Esp32/main/release/index.html.gz",
+  "release_url": "https://github.com/MinhDz/Decor_Esp32/releases/download/v3.4.5/firmware.bin",
+  "size": 2277712,
+  "web_size": 141634,
+  "changelog": "🚀 Space OS v3.4.5:\n- Fix stream/transcoder 5050 volume control & add Stream Video volume slider\n- Cloud OTA auto-updates Web UI (/index.html.gz) in LittleFS\n- Fix Companion CMD flashing & add Agent hands-free voice decision"
 }

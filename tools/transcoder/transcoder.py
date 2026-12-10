@@ -41,6 +41,30 @@ def _win_no_window_kwargs() -> dict:
         "startupinfo": si,
     }
 
+
+def _sync_volume_to_esp32(esp_ip: str, vol: int) -> None:
+    """Dong bo am luong loa (0-100%) xuong ESP32 qua /api/media/control khong chan luong chinh."""
+    ip = (esp_ip or "").strip()
+    if not ip or ip == "0.0.0.0":
+        return
+    v = max(0, min(100, int(vol)))
+
+    def _push():
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                f"http://{ip}/api/media/control",
+                data=json.dumps({"action": "volume", "value": v}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=1.8) as resp:
+                resp.read()
+        except Exception as e:
+            logger.debug(f"Khong the dong bo am luong xuong ESP32 ({ip}): {e}")
+
+    threading.Thread(target=_push, daemon=True).start()
+
 # Đảm bảo Windows console in tiếng Việt UTF-8 không bị lỗi charmap
 if sys.platform == "win32":
     try:
@@ -418,6 +442,7 @@ class StreamSession:
             self.fps = fps
             self.resolution = resolution
             self.volume = max(0, min(100, volume))
+            _sync_volume_to_esp32(self.esp_ip, self.volume)
             self.current_url = url
             self.audio_only = audio_only
 
@@ -853,8 +878,14 @@ class StreamSession:
             self.is_paused = not self.is_paused
             return {"status": "ok", "paused": self.is_paused}
 
-    def set_volume(self, vol):
+    def set_volume(self, vol, esp_ip=None):
         self.volume = max(0, min(100, int(vol)))
+        cfg = load_config()
+        cfg["volume"] = self.volume
+        save_config(cfg)
+        target_ip = (esp_ip or self.esp_ip or cfg.get("esp_ip") or "").strip()
+        if target_ip:
+            _sync_volume_to_esp32(target_ip, self.volume)
         return {"status": "ok", "volume": self.volume}
 
     def stop_locked(self):
@@ -1765,10 +1796,11 @@ HTML_DASHBOARD = """
 
     async function changeVolume(val) {
       document.getElementById('vol-val').innerText = val + '%';
+      const esp_ip = (document.getElementById('esp_ip') ? document.getElementById('esp_ip').value.trim() : '') || '';
       await fetch('/api/volume', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ volume: parseInt(val) })
+        body: JSON.stringify({ volume: parseInt(val), esp_ip })
       });
     }
 
@@ -2747,7 +2779,8 @@ def api_volume():
         return "", 204
     data = request.get_json() or {}
     vol = data.get("volume", 100)
-    return jsonify(session.set_volume(vol))
+    esp_ip = (data.get("esp_ip") or "").strip()
+    return jsonify(session.set_volume(vol, esp_ip=esp_ip))
 
 @app.route("/api/relay_audio", methods=["POST", "OPTIONS"])
 def api_relay_audio():

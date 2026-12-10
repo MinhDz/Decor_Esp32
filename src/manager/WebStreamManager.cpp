@@ -548,7 +548,7 @@ namespace {
                           info.hz, info.channels == 2 ? "Stereo" : "Mono", info.bitrate_kbps);
           }
 
-          int vol = max(TestAudio::getMusicVolumePct(), TestAudio::getXiaoZhiVolumePct());
+          int vol = TestAudio::getMusicVolumePct();
           float volScale = (vol > 0) ? ((float)vol / 100.0f) : 0.0f;
 
           for (int i = 0; i < samplesPerChannel; i++) {
