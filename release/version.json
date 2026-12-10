@@ -5,7 +5,7 @@
   "bin_url": "https://raw.githubusercontent.com/MinhDz/Decor_Esp32/main/release/firmware.bin",
   "web_url": "https://raw.githubusercontent.com/MinhDz/Decor_Esp32/main/release/index.html.gz",
   "release_url": "https://github.com/MinhDz/Decor_Esp32/releases/download/v3.4.5/firmware.bin",
-  "size": 2277712,
+  "size": 2276144,
   "web_size": 141634,
   "changelog": "🚀 Space OS v3.4.5:\n- Fix stream/transcoder 5050 volume control & add Stream Video volume slider\n- Cloud OTA auto-updates Web UI (/index.html.gz) in LittleFS\n- Fix Companion CMD flashing & add Agent hands-free voice decision"
 }
