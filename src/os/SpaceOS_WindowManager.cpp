@@ -11834,14 +11834,20 @@ namespace TestDisplay {
           s40AiLastScrollMs = now;
           s40AiState = AI_STATE_REPLYING;
           drawXiaoZhiAssistantScreen(true);
-        } else if (!XiaoZhiClient::isConversationActive() && (now - s40AiStateChangeMs > 3000)) {
-          // Task kết thúc mà không có kết quả (lỗi kết nối hoặc timeout)
-          s40AiEmotionTag = "CONFUSED";
-          eyeState = 8;
-          if (XiaoZhiClient::isPcGatewayMode()) {
-            s40AiReplyText = "Chua ket noi toi PC AI Gateway.\nHay kiem tra start_gateway.bat nhe!";
+        } else if (!XiaoZhiClient::isConversationActive() && (XiaoZhiClient::isTtsFinished() || (now - s40AiStateChangeMs > 3000))) {
+          // Task kết thúc mà không có kết quả (không nghe rõ hoặc lỗi kết nối)
+          if (XiaoZhiClient::isWebSocketConnected() && WiFi.status() == WL_CONNECTED) {
+            s40AiEmotionTag = "happy";
+            eyeState = 2;
+            s40AiReplyText = "Minh chua nghe ro, ban noi lai nhe!";
           } else {
-            s40AiReplyText = "Chua the ket noi toi AI Server.\nVui long kiem tra lai ket noi Wi-Fi!";
+            s40AiEmotionTag = "CONFUSED";
+            eyeState = 8;
+            if (XiaoZhiClient::isPcGatewayMode()) {
+              s40AiReplyText = "Chua ket noi toi PC AI Gateway.\nHay kiem tra start_gateway.bat nhe!";
+            } else {
+              s40AiReplyText = "Chua the ket noi toi AI Server.\nVui long kiem tra lai ket noi Wi-Fi!";
+            }
           }
           s40AiTotalLines = wrapTextWordBoundary(s40AiReplyText, 34, s40AiWrappedLines, 28);
           s40AiScrollLine = 0;

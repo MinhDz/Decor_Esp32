@@ -96,6 +96,78 @@ class SystemTrayApp:
         if self.icon:
             self.icon.notify("Đang tổng hợp và phát thanh bản tin thời sự VnExpress lên loa trạm!", "Trạm Decor Vũ Trụ")
 
+    def _on_open_agent_decision_dialog(self, icon, item):
+        def _show():
+            import json
+            import urllib.request
+            import tkinter as tk
+            from tkinter import messagebox
+
+            win = tk.Tk()
+            win.title("Yêu cầu Agent - Xác nhận / Lựa chọn (Rảnh tay)")
+            win.geometry("460x390")
+            win.configure(bg="#181825")
+            win.attributes("-topmost", True)
+
+            tk.Label(win, text="Tiêu đề Task / Yêu cầu cần xác nhận:", bg="#181825", fg="#cdd6f4", font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=14, pady=(12, 4))
+            title_ent = tk.Entry(win, bg="#313244", fg="#cdd6f4", insertbackground="#cdd6f4", font=("Segoe UI", 10))
+            title_ent.pack(fill="x", padx=14)
+            title_ent.insert(0, "Cài đặt gói thư viện hoặc chạy kiểm thử")
+
+            tk.Label(win, text="Mô tả chi tiết (tùy chọn):", bg="#181825", fg="#a6adc8", font=("Segoe UI", 9)).pack(anchor="w", padx=14, pady=(10, 4))
+            desc_ent = tk.Entry(win, bg="#313244", fg="#cdd6f4", insertbackground="#cdd6f4", font=("Segoe UI", 9))
+            desc_ent.pack(fill="x", padx=14)
+
+            tk.Label(win, text="Các lựa chọn (mỗi dòng 1 lựa chọn, để trống nếu chỉ cần OK / Reject):", bg="#181825", fg="#a6adc8", font=("Segoe UI", 9)).pack(anchor="w", padx=14, pady=(10, 4))
+            opts_txt = tk.Text(win, height=6, bg="#313244", fg="#cdd6f4", insertbackground="#cdd6f4", font=("Segoe UI", 9))
+            opts_txt.pack(fill="both", expand=True, padx=14)
+
+            wake_var = tk.BooleanVar(value=True)
+            tk.Checkbutton(win, text="Tự động đánh thức trạm & mở Mic nghe lệnh (OK / Reject / Chọn)", variable=wake_var, bg="#181825", fg="#a6e3a1", selectcolor="#313244", activebackground="#181825", font=("Segoe UI", 9)).pack(anchor="w", padx=14, pady=(8, 4))
+
+            def _submit():
+                t = title_ent.get().strip()
+                if not t:
+                    messagebox.showwarning("Thiếu tiêu đề", "Vui lòng nhập tiêu đề yêu cầu!", parent=win)
+                    return
+                d = desc_ent.get().strip()
+                raw_opts = [line.strip() for line in opts_txt.get("1.0", "end").splitlines() if line.strip()]
+                if not self.ai_gateway.is_running():
+                    self.ai_gateway.start()
+                    time.sleep(1.0)
+                cfg = self.cfg_manager.load_config() or {}
+                port = cfg.get("ai_gateway_port", 8765)
+                payload = {
+                    "title": t,
+                    "description": d,
+                    "options": raw_opts,
+                    "announce": True,
+                    "wake": bool(wake_var.get()),
+                    "show_mode20": False,
+                }
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/agent/request",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        res = json.loads(resp.read().decode("utf-8"))
+                    if self.icon:
+                        self.icon.notify(f"Đã phát thông báo Agent lên loa trạm: {t}", "Trạm Decor Vũ Trụ")
+                    win.destroy()
+                except Exception as e:
+                    messagebox.showerror("Lỗi gửi yêu cầu", str(e), parent=win)
+
+            btn_frame = tk.Frame(win, bg="#181825")
+            btn_frame.pack(fill="x", padx=14, pady=12)
+            tk.Button(btn_frame, text="📢 Gửi & Phát loa Trạm", command=_submit, bg="#89b4fa", fg="#11111b", font=("Segoe UI", 10, "bold"), relief="flat", padx=14, pady=6).pack(side="right")
+            tk.Button(btn_frame, text="Đóng", command=win.destroy, bg="#45475a", fg="#cdd6f4", font=("Segoe UI", 9), relief="flat", padx=12, pady=6).pack(side="right", padx=(0, 8))
+            win.mainloop()
+
+        threading.Thread(target=_show, daemon=True).start()
+
     def _on_toggle_autostart(self, icon, item):
         cfg = self.cfg_manager.load_config()
         new_val = not cfg.get("autostart", True)
@@ -147,6 +219,7 @@ class SystemTrayApp:
             item("🎵 Bảng Điều Khiển Âm Nhạc & Stream (Port 5050)", self._on_open_transcoder),
             item("🖥️ Mở Trang Web Trạm ESP32", self._on_open_esp_web),
             item("📰 Đọc Tin Thời Sự VnExpress (Loa Trạm)", self._on_trigger_news_broadcast),
+            item("🤖 Gửi Yêu Cầu Agent (Xác nhận / Lựa chọn)...", self._on_open_agent_decision_dialog),
             Menu.SEPARATOR,
             item(
                 "☑️ Gửi thông số PC (PC HUD)",

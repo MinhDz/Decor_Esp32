@@ -218,6 +218,41 @@ MCP_TOOL_DEFINITIONS = [
         }
     },
     {
+        "name": "pc.agent.list_pending",
+        "description": "Kiểm tra danh sách các yêu cầu xác nhận hoặc lựa chọn mà Agent đang chờ người dùng phản hồi (OK / Reject / chọn phương án).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_resolved": {
+                    "type": "boolean",
+                    "description": "Có bao gồm các yêu cầu đã xử lý gần đây hay không (mặc định false)."
+                }
+            }
+        }
+    },
+    {
+        "name": "pc.agent.resolve_decision",
+        "description": "Xác nhận (OK), từ chối (Reject), hoặc chọn một phương án trong danh sách lựa chọn cho yêu cầu Agent đang chờ. Dùng khi người dùng nói 'ok', 'đồng ý', 'reject', 'từ chối', 'chọn 1', 'chọn phương án ...'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "decision": {
+                    "type": "string",
+                    "description": "Quyết định của người dùng: 'ok', 'reject', số thứ tự ('1', '2'...), hoặc tên lựa chọn."
+                },
+                "request_id": {
+                    "type": "string",
+                    "description": "ID yêu cầu cần xử lý (bỏ trống để tự chọn yêu cầu đang chờ mới nhất)."
+                },
+                "selected_index": {
+                    "type": "integer",
+                    "description": "Chỉ số lựa chọn (0-based) nếu biết chính xác."
+                }
+            },
+            "required": ["decision"]
+        }
+    },
+    {
         "name": "pc.browser.open_url",
         "description": "Mở một trang web bất kỳ hoặc tìm kiếm Google bằng trình duyệt trên máy tính PC.",
         "inputSchema": {
@@ -662,6 +697,35 @@ def execute_pc_action(action: str, params: dict = None, esp32_ip: str = "192.168
         show_on_station = bool(params.get("show_on_station", True))
         target_ip = params.get("esp_ip") or esp32_ip or "192.168.1.82"
         return pc_get_vibe_coding_progress(project_hint=project_hint, show_on_station=show_on_station, esp32_ip=target_ip)
+
+    if act in ("pc.agent.list_pending", "agent_list_pending", "list_pending_decisions"):
+        from agent_decision_helper import list_agent_requests
+        inc = bool(params.get("include_resolved", False))
+        items = list_agent_requests(include_resolved=inc)
+        if not items:
+            return {"status": "ok", "success": True, "requests": [], "message": "Hiện không có yêu cầu nào từ Agent đang chờ xác nhận."}
+        pending_only = [r for r in items if r.get("status") == "pending"]
+        if pending_only:
+            top = pending_only[0]
+            opts = top.get("options") or []
+            opt_txt = f" Các lựa chọn: {', '.join(f'{i+1}. {o}' for i, o in enumerate(opts))}." if opts else " Cần nói OK hoặc Reject."
+            return {"status": "ok", "success": True, "requests": items, "message": f"Đang có {len(pending_only)} yêu cầu chờ xác nhận. Mới nhất: {top['title']}.{opt_txt}"}
+        return {"status": "ok", "success": True, "requests": items, "message": f"Có {len(items)} yêu cầu đã xử lý gần đây, không có yêu cầu mới đang chờ."}
+
+    if act in ("pc.agent.resolve_decision", "agent_resolve_decision", "resolve_agent_decision"):
+        from agent_decision_helper import resolve_agent_request, push_pending_to_station_mode20
+        dec = str(params.get("decision") or params.get("choice") or params.get("action") or "")
+        req_id = str(params.get("request_id") or "")
+        sel_idx = params.get("selected_index", -1)
+        try:
+            sel_idx = int(sel_idx)
+        except Exception:
+            sel_idx = -1
+        res = resolve_agent_request(dec, request_id=req_id, selected_index=sel_idx, resolved_by="voice_mcp")
+        if res.get("success") and res.get("request"):
+            target_ip = params.get("esp_ip") or esp32_ip or "192.168.1.82"
+            push_pending_to_station_mode20(target_ip, res["request"], show_on_station=False)
+        return res
 
     if act in ("play_zing", "pc.music.play_zing", "self.media.play_zing", "zingmp3"):
         query = params.get("query") or params.get("song") or params.get("title") or ""

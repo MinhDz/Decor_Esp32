@@ -1592,13 +1592,16 @@ void XiaoZhiClient::startWebSocket() {
     ws_cfg.user_agent = "Decor_Esp32_Station/2.0";
     ws_cfg.cert_pem = nullptr; // Không SSL trên mạng nội bộ LAN
     ws_cfg.skip_cert_common_name_check = true;
-    ws_cfg.ping_interval_sec = 10;
-    ws_cfg.pingpong_timeout_sec = 15;
+    ws_cfg.ping_interval_sec = 15;
+    ws_cfg.pingpong_timeout_sec = 30;
     ws_cfg.disable_pingpong_discon = false;
     ws_cfg.keep_alive_enable = true;
-    ws_cfg.task_stack = 4096;
+    ws_cfg.keep_alive_idle = 10;
+    ws_cfg.keep_alive_interval = 5;
+    ws_cfg.keep_alive_count = 3;
+    ws_cfg.task_stack = 8192;
     ws_cfg.task_prio = 5;
-    ws_cfg.buffer_size = 4096;
+    ws_cfg.buffer_size = 8192;
 
     Serial.println("\n🚀 [PC GATEWAY WS] Đang mở kết nối WebSocket tới PC Local AI Gateway...");
     Serial.printf("🌐 Endpoint : %s\n", s_wsUri.c_str());
@@ -1909,6 +1912,12 @@ bool XiaoZhiClient::sendAudioToXiaoZhi(const int16_t* pcmSamples, size_t sampleC
     String currentPartial = (s_lastAiFullReply.length() > 0) ? s_lastAiFullReply : s_lastLlmText;
     if (onProgress) {
       onProgress(s_lastSttText, currentPartial, s_lastEmotion, false);
+    }
+
+    // Nếu máy chủ đã báo kết thúc phiên (done/tts stop) nhưng không có câu trả lời (VD: không nghe rõ lời nói)
+    if (s_ttsFinished && !s_ttsReceived && !s_llmReceived) {
+      Serial.println("ℹ️ [AI AUDIO] Máy chủ đã kết thúc phiên (không có nội dung lời nói rõ ràng).");
+      break;
     }
 
     // Nếu máy chủ đã phát tín hiệu kết thúc TTS (type: tts/done, state: stop) VÀ loa đã phát xong hết dữ liệu PCM

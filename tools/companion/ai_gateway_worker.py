@@ -201,6 +201,15 @@ def synthesize_sentence_worker(text: str, voice: str) -> bytes:
 
     # 4. Chuyển đổi MP3 sang Raw PCM 16kHz 16-bit Mono qua FFmpeg
     try:
+        sub_kwargs = {}
+        if sys.platform == "win32":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = subprocess.SW_HIDE
+            sub_kwargs = {
+                "creationflags": subprocess.CREATE_NO_WINDOW,
+                "startupinfo": si,
+            }
         proc = subprocess.run(
             [
                 FFMPEG_EXE, "-hide_banner", "-loglevel", "error",
@@ -210,7 +219,8 @@ def synthesize_sentence_worker(text: str, voice: str) -> bytes:
             input=mp3_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            check=False
+            check=False,
+            **sub_kwargs,
         )
         if proc.returncode == 0:
             return proc.stdout
@@ -653,6 +663,12 @@ async def ask_gemini_internal(cfg: dict, model_id: str, wav_bytes: bytes, enable
     if ai_name.lower() not in system_inst.lower():
         system_inst = f"Tên của bạn là {ai_name} (Trợ lý AI trên Trạm Decor Vũ Trụ, câu đánh thức: \"{wake_word}\"). " + system_inst
     mcp_catalog = build_mcp_system_catalog_prompt()
+    pending_ctx = ""
+    try:
+        from agent_decision_helper import build_pending_prompt_context
+        pending_ctx = build_pending_prompt_context()
+    except Exception:
+        pass
 
     wake_rule = ""
     if is_wake_check:
@@ -665,6 +681,7 @@ async def ask_gemini_internal(cfg: dict, model_id: str, wav_bytes: bytes, enable
     prompt = (
         f"{system_inst}\n"
         f"{wake_rule}\n"
+        f"{pending_ctx}\n"
         f"{mcp_catalog}\n\n"
         "Nhiệm vụ:\n"
         "1. Nghe tệp âm thanh đính kèm và nhận diện chính xác từng từ tiếng Việt người dùng vừa nói (STT). "
@@ -765,6 +782,17 @@ async def process_with_gemini(cfg: dict, model_id: str, wav_bytes: bytes, enable
     if user_text:
         logger.info(f"🗣️ [STT GEMINI]: \"{user_text}\"")
         await ws.send_str(json.dumps({"type": "stt", "text": user_text}, ensure_ascii=False))
+        # Fallback nhanh neu nguoi dung noi ngan "ok", "reject", "chon 1"... khi co yeu cau Agent dang cho
+        try:
+            from agent_decision_helper import match_fast_voice_decision, push_pending_to_station_mode20
+            fast_res = match_fast_voice_decision(user_text)
+            if fast_res and fast_res.get("success"):
+                reply = fast_res.get("message") or reply
+                esp_ip = (cfg.get("esp32_ip") or "").strip()
+                if esp_ip and fast_res.get("request"):
+                    await asyncio.to_thread(push_pending_to_station_mode20, esp_ip, fast_res["request"], False)
+        except Exception as fe:
+            logger.debug(f"Fast voice decision check skipped: {fe}")
     else:
         logger.info(f"🗣️ [STT GEMINI]: Không có nội dung lời nói rõ ràng")
         return
@@ -1227,6 +1255,158 @@ class AiGatewayServer:
         status_code = 200 if result.get("success", False) else 400
         return web.json_response(result, status=status_code)
 
+    async def _broadcast_station_announcement(self, text: str, voice: str = "", emotion: str = "happy", wake_for_decision: bool = True) -> int:
+        """Phat thong bao TTS xuong tat ca Tram ESP32 dang ket noi WebSocket (tu dong mo mic Live neu wake_for_decision=True)."""
+        dead_clients = {c for c in ACTIVE_WS_CLIENTS if c.closed}
+        ACTIVE_WS_CLIENTS.difference_update(dead_clients)
+        if not ACTIVE_WS_CLIENTS:
+            return 0
+
+        cfg = self.get_cfg() or {}
+        use_voice = voice or cfg.get("ai_gateway_voice", "vi-VN-HoaiMyNeural")
+        sentences = split_into_smart_sentences(text, max_chars=130)
+        sent_count = 0
+
+        for ws in list(ACTIVE_WS_CLIENTS):
+            if ws.closed:
+                continue
+            await cancel_existing_ws_stream(ws)
+
+            async def _send_announce(target_ws=ws, s_list=sentences, v_code=use_voice, msg_txt=text, emo=emotion, wake_flag=wake_for_decision):
+                try:
+                    if not target_ws.closed:
+                        await target_ws.send_str(json.dumps({
+                            "type": "answer",
+                            "text": msg_txt,
+                            "sources": "Agent Decision",
+                            "emotion": emo,
+                            "wake_triggered": bool(wake_flag),
+                        }, ensure_ascii=False))
+                    await stream_sentences_tts_pcm(s_list, v_code, target_ws)
+                    if not target_ws.closed:
+                        await target_ws.send_str(json.dumps({"type": "done"}))
+                except asyncio.CancelledError:
+                    logger.info("🛑 Đã dừng thông báo Agent cũ do có luồng mới.")
+                except Exception as we:
+                    logger.warning(f"Lỗi phát thông báo Agent xuống ws: {we}")
+                finally:
+                    if ACTIVE_WS_STREAMS.get(target_ws) is asyncio.current_task():
+                        ACTIVE_WS_STREAMS.pop(target_ws, None)
+
+            ACTIVE_WS_STREAMS[ws] = asyncio.create_task(_send_announce())
+            sent_count += 1
+        return sent_count
+
+    async def handle_http_agent_request(self, request: web.Request) -> web.Response:
+        """GET: xem danh sach yeu cau Agent; POST: tao yeu cau xac nhan / lua chon & phat loa tram."""
+        from agent_decision_helper import (
+            create_agent_request,
+            get_active_pending_request,
+            get_request_by_id,
+            list_agent_requests,
+            build_announcement_text,
+            push_pending_to_station_mode20,
+            wait_for_request_resolution,
+        )
+
+        if request.method == "GET":
+            req_id = request.query.get("id", "").strip()
+            if req_id:
+                item = get_request_by_id(req_id)
+                if not item:
+                    return web.json_response({"status": "error", "message": "Không tìm thấy request_id"}, status=404)
+                return web.json_response({"status": "ok", "request": item})
+            return web.json_response({
+                "status": "ok",
+                "pending": get_active_pending_request(),
+                "requests": list_agent_requests(include_resolved=True, limit=15),
+            })
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+
+        title = str(body.get("title") or "").strip()
+        if not title:
+            return web.json_response({"status": "error", "success": False, "message": "Thiếu 'title'"}, status=400)
+
+        description = str(body.get("description") or "").strip()
+        kind = str(body.get("kind") or "auto").strip()
+        options = body.get("options")
+        source = str(body.get("source") or "Antigravity IDE").strip()
+        task_id = str(body.get("task_id") or "").strip()
+        announce = bool(body.get("announce", True))
+        wake_for_decision = bool(body.get("wake", True))
+        show_mode20 = bool(body.get("show_mode20", False))
+        wait_decision = bool(body.get("wait", False))
+        timeout_sec = float(body.get("timeout", 120.0))
+
+        req_item = create_agent_request(
+            title=title,
+            description=description,
+            kind=kind,
+            options=options,
+            source=source,
+            task_id=task_id,
+        )
+        cfg = self.get_cfg() or {}
+        esp_ip = (cfg.get("esp32_ip") or "").strip()
+        if esp_ip:
+            await asyncio.to_thread(push_pending_to_station_mode20, esp_ip, req_item, show_mode20)
+
+        announced_clients = 0
+        announcement_text = build_announcement_text(req_item)
+        if announce:
+            announced_clients = await self._broadcast_station_announcement(
+                announcement_text,
+                voice=str(body.get("voice") or ""),
+                emotion="happy",
+                wake_for_decision=wake_for_decision,
+            )
+
+        if wait_decision:
+            resolved = await asyncio.to_thread(wait_for_request_resolution, req_item["id"], timeout_sec)
+            return web.json_response({
+                "status": "ok",
+                "success": True,
+                "announced_clients": announced_clients,
+                "announcement": announcement_text,
+                "request": resolved or req_item,
+            })
+
+        return web.json_response({
+            "status": "ok",
+            "success": True,
+            "announced_clients": announced_clients,
+            "announcement": announcement_text,
+            "request": req_item,
+        })
+
+    async def handle_http_agent_resolve(self, request: web.Request) -> web.Response:
+        """Giai quyet thu cong hoac qua API cho yeu cau Agent dang cho."""
+        from agent_decision_helper import resolve_agent_request, push_pending_to_station_mode20
+        try:
+            body = await request.json()
+        except Exception:
+            body = dict(request.query)
+
+        decision = str(body.get("decision") or body.get("choice") or "").strip()
+        req_id = str(body.get("id") or body.get("request_id") or "").strip()
+        sel_idx = body.get("selected_index", -1)
+        try:
+            sel_idx = int(sel_idx)
+        except Exception:
+            sel_idx = -1
+
+        res = resolve_agent_request(decision, request_id=req_id, selected_index=sel_idx, resolved_by="http_api")
+        if res.get("success") and res.get("request"):
+            cfg = self.get_cfg() or {}
+            esp_ip = (cfg.get("esp32_ip") or "").strip()
+            if esp_ip:
+                await asyncio.to_thread(push_pending_to_station_mode20, esp_ip, res["request"], False)
+        return web.json_response(res, status=200 if res.get("success") else 400)
+
     async def handle_http_chat(self, request: web.Request) -> web.Response:
         cfg = self.get_cfg()
         message = ""
@@ -1301,7 +1481,7 @@ class AiGatewayServer:
         }, headers={"Access-Control-Allow-Origin": "*"})
 
     async def handle_websocket(self, request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse(max_msg_size=8 * 1024 * 1024)
+        ws = web.WebSocketResponse(max_msg_size=8 * 1024 * 1024, heartbeat=20.0)
         await ws.prepare(request)
 
         peer = request.remote
@@ -1317,6 +1497,23 @@ class AiGatewayServer:
         session_ai_name = ""
         session_wake_word = ""
         rec_filename = ""
+
+        async def _launch_ws_job(coro_fn):
+            await cancel_existing_ws_stream(ws)
+            async def _runner():
+                try:
+                    await coro_fn()
+                except asyncio.CancelledError:
+                    logger.info("🛑 Đã hủy tác vụ AI/TTS cũ trên WebSocket do có phiên mới.")
+                except (ConnectionResetError, aiohttp.client_exceptions.ClientConnectionResetError):
+                    logger.info("🔌 Socket đã đóng khi đang gửi phản hồi WebSocket.")
+                except Exception as job_err:
+                    logger.exception(f"Lỗi tác vụ WebSocket: {job_err}")
+                finally:
+                    if ACTIVE_WS_STREAMS.get(ws) is asyncio.current_task():
+                        ACTIVE_WS_STREAMS.pop(ws, None)
+
+            ACTIVE_WS_STREAMS[ws] = asyncio.create_task(_runner())
 
         try:
             async for msg in ws:
@@ -1338,88 +1535,105 @@ class AiGatewayServer:
                         sample_rate = int(data.get("sample_rate", 16000))
                         logger.info(f"🎙️ Phiên mới: type={msg_type}, model={model_key}, wake_check={is_wake_check}, ai_name={session_ai_name or cfg.get('ai_name', 'XiaoZhi')}")
                     elif msg_type == "end":
-                        cfg = dict(self.get_cfg())
+                        turn_cfg = dict(self.get_cfg())
                         if session_ai_name:
-                            cfg["ai_name"] = session_ai_name
+                            turn_cfg["ai_name"] = session_ai_name
                         if session_wake_word:
-                            cfg["wake_word"] = session_wake_word
-                        cfg["_wake_check"] = is_wake_check
-                        logger.info(f"📦 Đã nhận xong {len(pcm_buf)} bytes PCM từ Mic ESP32. Bắt đầu xử lý...")
-                        wav_bytes = pcm_to_wav_bytes(bytes(pcm_buf), sample_rate)
-                        rec_dir = Path(__file__).resolve().parent.parent / "gateway" / "recordings"
-                        rec_dir.mkdir(parents=True, exist_ok=True)
-                        try:
-                            (rec_dir / "rec_ai_latest.wav").write_bytes(wav_bytes)
-                        except Exception:
-                            pass
+                            turn_cfg["wake_word"] = session_wake_word
+                        turn_cfg["_wake_check"] = is_wake_check
+                        pcm_snapshot = bytes(pcm_buf)
+                        turn_sample_rate = sample_rate
+                        turn_is_mic_test = is_mic_test
+                        turn_rec_filename = rec_filename
+                        turn_model_key = model_key
+                        turn_enable_search = enable_search
 
-                        if is_mic_test:
+                        async def _handle_end_turn():
+                            logger.info(f"📦 Đã nhận xong {len(pcm_snapshot)} bytes PCM từ Mic ESP32. Bắt đầu xử lý...")
+                            wav_bytes = pcm_to_wav_bytes(pcm_snapshot, turn_sample_rate)
                             rec_dir = Path(__file__).resolve().parent.parent / "gateway" / "recordings"
                             rec_dir.mkdir(parents=True, exist_ok=True)
-                            save_name = Path(rec_filename).name if rec_filename else f"rec_{time.strftime('%Hh%Mm%Ss_%d_%m')}.wav"
-                            target_file = rec_dir / save_name
-                            target_file.write_bytes(wav_bytes)
-                            (rec_dir / "rec_latest.wav").write_bytes(wav_bytes)
-                            logger.info(f"🎉 [MIC TEST] Đã lưu tệp vào PC: {target_file}")
                             try:
-                                import winsound
-                                winsound.PlaySound(str(target_file), winsound.SND_FILENAME | winsound.SND_ASYNC)
-                                logger.info(f"🔊 [PC SPEAKER] Đang tự động phát {save_name} ra loa máy tính...")
+                                (rec_dir / "rec_ai_latest.wav").write_bytes(wav_bytes)
                             except Exception:
                                 pass
-                            await ws.send_str(json.dumps({"type": "done", "status": "ok", "filename": save_name}))
-                            continue
 
-                        model_to_use = cfg.get("gemini_model") or "gemini-flash-lite-latest"
-                        if model_key == "deepseek-r1":
-                            await process_with_openai_compat(cfg, wav_bytes, enable_search, ws)
-                        elif model_key == "gemini-pro":
-                            await process_with_gemini(cfg, model_to_use, wav_bytes, enable_search, ws)
-                        else:
-                            await process_with_gemini(cfg, model_to_use, wav_bytes, enable_search, ws)
+                            if turn_is_mic_test:
+                                save_name = Path(turn_rec_filename).name if turn_rec_filename else f"rec_{time.strftime('%Hh%Mm%Ss_%d_%m')}.wav"
+                                target_file = rec_dir / save_name
+                                target_file.write_bytes(wav_bytes)
+                                (rec_dir / "rec_latest.wav").write_bytes(wav_bytes)
+                                logger.info(f"🎉 [MIC TEST] Đã lưu tệp vào PC: {target_file}")
+                                try:
+                                    import winsound
+                                    winsound.PlaySound(str(target_file), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                                    logger.info(f"🔊 [PC SPEAKER] Đang tự động phát {save_name} ra loa máy tính...")
+                                except Exception:
+                                    pass
+                                if not ws.closed:
+                                    await ws.send_str(json.dumps({"type": "done", "status": "ok", "filename": save_name}))
+                                return
 
-                        await ws.send_str(json.dumps({"type": "done"}))
-                        logger.info("🏁 [DONE] Đã hoàn tất toàn bộ chu kỳ phản hồi.")
+                            model_to_use = turn_cfg.get("gemini_model") or "gemini-flash-lite-latest"
+                            if turn_model_key == "deepseek-r1":
+                                await process_with_openai_compat(turn_cfg, wav_bytes, turn_enable_search, ws)
+                            else:
+                                await process_with_gemini(turn_cfg, model_to_use, wav_bytes, turn_enable_search, ws)
+
+                            if not ws.closed:
+                                await ws.send_str(json.dumps({"type": "done"}))
+                            logger.info("🏁 [DONE] Đã hoàn tất toàn bộ chu kỳ phản hồi.")
+
+                        await _launch_ws_job(_handle_end_turn)
                     elif msg_type in ("speak", "text"):
                         txt = data.get("text") or data.get("message", "")
                         if txt:
-                            logger.info(f"💬 Yêu cầu phát âm thanh: {txt}")
-                            sentences = split_into_smart_sentences(txt, max_chars=130)
                             voice = data.get("voice") or cfg.get("ai_gateway_voice", "vi-VN-HoaiMyNeural")
-                            await ws.send_str(json.dumps({
-                                "type": "answer",
-                                "text": txt,
-                                "sources": "Local Text",
-                                "emotion": detect_emotion_from_text(txt)
-                            }, ensure_ascii=False))
-                            await stream_sentences_tts_pcm(sentences, voice, ws)
-                            await ws.send_str(json.dumps({"type": "done"}))
+                            async def _handle_speak_turn(speak_txt=txt, speak_voice=voice):
+                                logger.info(f"💬 Yêu cầu phát âm thanh: {speak_txt}")
+                                sentences = split_into_smart_sentences(speak_txt, max_chars=130)
+                                if not ws.closed:
+                                    await ws.send_str(json.dumps({
+                                        "type": "answer",
+                                        "text": speak_txt,
+                                        "sources": "Local Text",
+                                        "emotion": detect_emotion_from_text(speak_txt)
+                                    }, ensure_ascii=False))
+                                await stream_sentences_tts_pcm(sentences, speak_voice, ws)
+                                if not ws.closed:
+                                    await ws.send_str(json.dumps({"type": "done"}))
+                            await _launch_ws_job(_handle_speak_turn)
                     elif msg_type == "news":
-                        logger.info("📰 Yêu cầu đọc bản tin từ trạm...")
-                        news = await asyncio.to_thread(fetch_vnexpress_news, 4)
-                        if news:
-                            articles = [f"Chào bạn! Sau đây là bản tin thời sự tổng hợp nổi bật nhất ngày {time.strftime('%d tháng %m')}:"]
-                            for idx, item in enumerate(news, 1):
-                                articles.append(f"Tin thứ {idx}: {item['title']}. {item['summary']}.")
-                            articles.append("Bản tin đến đây là kết thúc. Chúc bạn một ngày tốt lành!")
-                            art_text = " ".join(articles)
-                        else:
-                            art_text = "Không thể kết nối đến máy chủ tin tức vào lúc này."
-                        sentences = split_into_smart_sentences(art_text, max_chars=130)
                         voice = data.get("voice") or cfg.get("ai_gateway_voice", "vi-VN-HoaiMyNeural")
-                        await ws.send_str(json.dumps({
-                            "type": "answer",
-                            "text": art_text,
-                            "sources": "VnExpress RSS",
-                            "emotion": "happy"
-                        }, ensure_ascii=False))
-                        await stream_sentences_tts_pcm(sentences, voice, ws)
-                        await ws.send_str(json.dumps({"type": "done"}))
+                        async def _handle_news_turn(news_voice=voice):
+                            logger.info("📰 Yêu cầu đọc bản tin từ trạm...")
+                            news = await asyncio.to_thread(fetch_vnexpress_news, 4)
+                            if news:
+                                articles = [f"Chào bạn! Sau đây là bản tin thời sự tổng hợp nổi bật nhất ngày {time.strftime('%d tháng %m')}:"]
+                                for idx, item in enumerate(news, 1):
+                                    articles.append(f"Tin thứ {idx}: {item['title']}. {item['summary']}.")
+                                articles.append("Bản tin đến đây là kết thúc. Chúc bạn một ngày tốt lành!")
+                                art_text = " ".join(articles)
+                            else:
+                                art_text = "Không thể kết nối đến máy chủ tin tức vào lúc này."
+                            sentences = split_into_smart_sentences(art_text, max_chars=130)
+                            if not ws.closed:
+                                await ws.send_str(json.dumps({
+                                    "type": "answer",
+                                    "text": art_text,
+                                    "sources": "VnExpress RSS",
+                                    "emotion": "happy"
+                                }, ensure_ascii=False))
+                            await stream_sentences_tts_pcm(sentences, news_voice, ws)
+                            if not ws.closed:
+                                await ws.send_str(json.dumps({"type": "done"}))
+                        await _launch_ws_job(_handle_news_turn)
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     logger.error(f"WebSocket error: {ws.exception()}")
         except Exception as e:
             logger.exception(f"Lỗi phiên WebSocket: {e}")
         finally:
+            await cancel_existing_ws_stream(ws)
             ACTIVE_WS_CLIENTS.discard(ws)
             logger.info(f"🔌 ESP32 đã ngắt kết nối WebSocket ({peer})")
 
@@ -1476,6 +1690,11 @@ def create_aiohttp_app(server_handler):
     app.router.add_options("/api/mcp/tools", server_handler.handle_http_options)
     app.router.add_post("/api/mcp/call", server_handler.handle_http_mcp_call)
     app.router.add_options("/api/mcp/call", server_handler.handle_http_options)
+    app.router.add_get("/api/agent/request", server_handler.handle_http_agent_request)
+    app.router.add_post("/api/agent/request", server_handler.handle_http_agent_request)
+    app.router.add_options("/api/agent/request", server_handler.handle_http_options)
+    app.router.add_post("/api/agent/resolve", server_handler.handle_http_agent_resolve)
+    app.router.add_options("/api/agent/resolve", server_handler.handle_http_options)
     app.router.add_get("/ws", server_handler.handle_websocket)
     app.router.add_get("/", server_handler.handle_websocket)
     return app
@@ -1550,6 +1769,9 @@ class AiGatewayWorker:
                         with urllib.request.urlopen(f"http://{esp_ip}/api/agent/status", timeout=1.5) as resp:
                             st = json.loads(resp.read().decode("utf-8", errors="ignore"))
                         if st.get("current_mode") != 20:
+                            continue
+                        from agent_decision_helper import get_active_pending_request
+                        if get_active_pending_request() is not None:
                             continue
                         from vibe_coding_helper import collect_vibe_coding_status, push_vibe_status_to_esp32
                         info = collect_vibe_coding_status()

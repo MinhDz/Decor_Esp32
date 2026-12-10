@@ -28,6 +28,19 @@ import urllib.parse
 from pathlib import Path
 from flask import Flask, request, jsonify, Response, render_template_string
 
+
+def _win_no_window_kwargs() -> dict:
+    """An cua so CMD khi goi ffmpeg/yt-dlp/node trong ban dong goi --noconsole tren Windows."""
+    if sys.platform != "win32":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = subprocess.SW_HIDE
+    return {
+        "creationflags": subprocess.CREATE_NO_WINDOW,
+        "startupinfo": si,
+    }
+
 # Đảm bảo Windows console in tiếng Việt UTF-8 không bị lỗi charmap
 if sys.platform == "win32":
     try:
@@ -166,7 +179,7 @@ def parse_youtube_playlist(url, max_tracks=24):
         cmd[len(YT_DLP_CMD):len(YT_DLP_CMD)] = ["--js-runtimes", f"node:{NODE_EXE}"]
 
     logger.info(f"Đang đọc danh sách bài hát YouTube Playlist qua yt-dlp: {url}")
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30, **_win_no_window_kwargs())
     if res.returncode != 0:
         err = res.stderr or res.stdout or ""
         if "The playlist does not exist" in err:
@@ -347,11 +360,11 @@ class StreamSession:
             cmd_stream[len(YT_DLP_CMD):len(YT_DLP_CMD)] = ["--js-runtimes", f"node:{NODE_EXE}"]
 
         logger.info(f"Đang phân tích & trích xuất direct media stream qua yt-dlp (audio_only={audio_only}): {url}")
-        res_stream = subprocess.run(cmd_stream, capture_output=True, text=True, timeout=25)
+        res_stream = subprocess.run(cmd_stream, capture_output=True, text=True, timeout=25, **_win_no_window_kwargs())
         if res_stream.returncode != 0:
             # Fallback an toàn (tránh cờ -f best gây cảnh báo/lỗi trên một số phiên bản yt-dlp)
             cmd_fallback = list(YT_DLP_CMD) + ["--no-playlist", "-f", "b/bv*+ba", "--print", "%(title)s", "-g", url]
-            res_stream = subprocess.run(cmd_fallback, capture_output=True, text=True, timeout=20)
+            res_stream = subprocess.run(cmd_fallback, capture_output=True, text=True, timeout=20, **_win_no_window_kwargs())
             if res_stream.returncode != 0:
                 err_msg = res_stream.stderr or res_stream.stdout or "Không rõ lỗi"
                 raise RuntimeError(f"yt-dlp không thể trích xuất stream: {err_msg[:200]}")
@@ -447,7 +460,7 @@ class StreamSession:
                     "-q:v", "7",
                     "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"
                 ]
-                self.proc_video = subprocess.Popen(v_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=65536)
+                self.proc_video = subprocess.Popen(v_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=65536, **_win_no_window_kwargs())
                 self.has_video = True
             else:
                 self.proc_video = None
@@ -465,7 +478,7 @@ class StreamSession:
                 "-f", "s16le", "pipe:1"
             ]
 
-            self.proc_audio = subprocess.Popen(a_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=32768)
+            self.proc_audio = subprocess.Popen(a_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=32768, **_win_no_window_kwargs())
             self.has_audio = (self.proc_audio is not None)
 
             self.is_running = True
